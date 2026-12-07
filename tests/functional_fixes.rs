@@ -45,8 +45,7 @@ fn write_process_artifact(root: &std::path::Path, slug: &str, name: &str, versio
                     "type": "process",
                     "executable": "bin/server.py",
                     "healthPath": "/",
-                    "stopTimeoutSeconds": 5,
-                    "startupTimeoutSeconds": 10
+                    "stopTimeoutSeconds": 5
                 }
             }
         }))
@@ -58,7 +57,13 @@ fn write_process_artifact(root: &std::path::Path, slug: &str, name: &str, versio
         &script,
         r#"#!/usr/bin/env python3
 import os
+import socketserver
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class FastHTTPServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -71,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-HTTPServer(("127.0.0.1", int(os.environ["NEOSCO_PORT"])), Handler).serve_forever()
+FastHTTPServer(("127.0.0.1", int(os.environ["NEOSCO_PORT"])), Handler).serve_forever()
 "#,
     )
     .unwrap();

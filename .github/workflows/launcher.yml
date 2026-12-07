@@ -171,9 +171,11 @@ jobs:
           sudo mkdir -p /usr/local/bin /usr/local/var/neosco
           sudo cp target/release/neosco-launcher /usr/local/bin/neosco-launcher
           sudo cp install/com.neosco.launcher.plist /Library/LaunchDaemons/
-          # This job tests restart/adoption, not the sign-in UI.
+          # This job tests restart/adoption, not the sign-in UI; remove --auth password
+          # and bind loopback so no-auth mode complies with the loopback-only guard.
           sudo plutil -remove ProgramArguments.1 /Library/LaunchDaemons/com.neosco.launcher.plist
           sudo plutil -remove ProgramArguments.1 /Library/LaunchDaemons/com.neosco.launcher.plist
+          sudo plutil -replace ProgramArguments.2 -string 127.0.0.1:8080 /Library/LaunchDaemons/com.neosco.launcher.plist
 
           ARTIFACT=/usr/local/var/neosco/artifacts/mac/app/current
           sudo mkdir -p "$ARTIFACT/bin"
