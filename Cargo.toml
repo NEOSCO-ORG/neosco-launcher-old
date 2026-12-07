@@ -1,6 +1,6 @@
 [package]
 name = "neosco-launcher"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Neosco Launcher: environment supervisor, reverse proxy, and control API"
 license = "UNLICENSED"
