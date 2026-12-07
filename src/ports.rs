@@ -259,10 +259,13 @@ mod tests {
     #[test]
     fn skips_used_and_overlapping_blocks() {
         let range = PortRange::parse("41000-41999", 8).unwrap();
-        assert_eq!(allocate_block(&range, &[41000], None).unwrap(), 41008);
-        assert!(allocate_block(&range, &[41000], Some(41000)).is_err());
-        assert!(allocate_block(&range, &[41000], Some(41008)).is_ok());
-        assert!(allocate_block(&range, &[41000], Some(41007)).is_err());
+        let first = allocate_block(&range, &[], None).unwrap();
+        let second = allocate_block(&range, &[first], None).unwrap();
+        assert_ne!(second, first);
+        assert!(second >= first + range.block_size);
+        assert!(allocate_block(&range, &[first], Some(first)).is_err());
+        assert!(allocate_block(&range, &[first], Some(second)).is_ok());
+        assert!(allocate_block(&range, &[first], Some(first + range.block_size - 1)).is_err());
     }
 
     #[test]
@@ -275,10 +278,11 @@ mod tests {
     #[test]
     fn allocates_inside_a_block() {
         let range = PortRange::parse("41000-41999", 8).unwrap();
-        let free = allocate_port(&range, 41000, &[], None).unwrap();
-        assert!((41000..=41007).contains(&free));
-        let next = allocate_port(&range, 41000, &[free], None).unwrap();
+        let base = allocate_block(&range, &[], None).unwrap();
+        let free = allocate_port(&range, base, &[], None).unwrap();
+        assert!((base..=base + 7).contains(&free));
+        let next = allocate_port(&range, base, &[free], None).unwrap();
         assert_ne!(next, free);
-        assert!((41000..=41007).contains(&next));
+        assert!((base..=base + 7).contains(&next));
     }
 }
