@@ -7,9 +7,14 @@ do not consume ports; the launcher serves them on the public listener.
 ## Defaults
 
 ```text
-NEOSCO_PORT_RANGE=41000-41999
+NEOSCO_PORT_RANGE=20000-20999
 NEOSCO_PORT_BLOCK_SIZE=8
 ```
+
+The default range sits outside the default TCP ephemeral port ranges on Linux
+(`32768-60999`), macOS, and Windows (`49152-65535`). `doctor` warns if a custom
+`NEOSCO_PORT_RANGE` overlaps the host OS ephemeral range. Existing environments
+keep their previously persisted `port_base` across upgrades.
 
 ```text
 site-prod  41000-41007   app 41000

@@ -109,5 +109,6 @@ application settings.
 - [Backups](docs/operations/backups.md)
 - [Applications](docs/operations/apps.md)
 - [Ocean workspace design](docs/design/ocean.md)
+- [Handover](docs/HANDOVER.md)
 - [Launcher API](contracts/launcher-api.md)
 - [Routes](contracts/routes.md)

@@ -40,18 +40,61 @@ pub struct UpdateOutcome {
     pub version: String,
     pub asset: String,
     pub sha256: String,
+    pub already_current: bool,
+}
+
+fn check_update_allowed(current: &str, latest: &str, allow_downgrade: bool) -> Result<bool> {
+    let (update_available, downgrade) = version_status(current, latest)?;
+    if !update_available && !downgrade {
+        return Ok(false);
+    }
+    if downgrade && !allow_downgrade {
+        bail!(
+            "refusing to downgrade launcher from {current} to {latest}; pass --allow-downgrade to override"
+        );
+    }
+    Ok(true)
+}
+
+fn locate_extracted_binary(
+    extracted: &Path,
+    expected_relative: &str,
+) -> Result<std::path::PathBuf> {
+    let direct = extracted.join(expected_relative);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    if let Some(file_name) = Path::new(expected_relative).file_name() {
+        let flattened = extracted.join(file_name);
+        if flattened.is_file() {
+            return Ok(flattened);
+        }
+    }
+    bail!(
+        "launcher executable {} is missing from extracted update archive",
+        expected_relative
+    )
 }
 
 /// Downloads and installs a launcher update. This is only called from an
 /// explicit CLI/desktop action; there is no background or self-update path.
-pub async fn run(repository: &str, channel: &str) -> Result<UpdateOutcome> {
+pub async fn run(repository: &str, channel: &str, allow_downgrade: bool) -> Result<UpdateOutcome> {
     let (owner, repo) = repository
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("update repository must be owner/repo"))?;
     let github = GithubReleases::new(owner, repo)?;
     let release = github.latest_for_channel(channel).await?;
     let latest = release_version(&release);
+    let current = env!("CARGO_PKG_VERSION");
     let selected = select_asset(&release)?;
+    if !check_update_allowed(current, &latest, allow_downgrade)? {
+        return Ok(UpdateOutcome {
+            version: latest,
+            asset: selected.name.to_string(),
+            sha256: selected.sha256,
+            already_current: true,
+        });
+    }
     let asset = github.asset(&release, selected.name).await?;
     if asset.size == 0 {
         bail!("release {} asset {} is empty", release.tag_name, asset.name);
@@ -60,28 +103,26 @@ pub async fn run(repository: &str, channel: &str) -> Result<UpdateOutcome> {
     let temp =
         std::env::temp_dir().join(format!("neosco-launcher-update-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp)?;
-    let archive = temp.join(selected.name);
-    github.download(&asset, &archive).await?;
-    github.verify_asset(&asset, &archive).await?;
+    let result = async {
+        let archive = temp.join(selected.name);
+        github.download(&asset, &archive).await?;
+        github.verify_asset(&asset, &archive).await?;
 
-    let extracted = temp.join("extracted");
-    std::fs::create_dir_all(&extracted)?;
-    crate::archive::extract_tar_gz(&archive, &extracted)?;
-    let binary = extracted.join(selected.binary);
-    if !binary.is_file() {
-        bail!(
-            "launcher executable {} is missing from {}",
-            selected.binary,
-            selected.name
-        );
+        let extracted = temp.join("extracted");
+        std::fs::create_dir_all(&extracted)?;
+        crate::archive::extract_tar_gz_exact(&archive, &extracted)?;
+        let binary = locate_extracted_binary(&extracted, selected.binary)?;
+        install_binary(&binary, &std::env::current_exe()?)?;
+        Ok(UpdateOutcome {
+            version: latest,
+            asset: selected.name.to_string(),
+            sha256: selected.sha256,
+            already_current: false,
+        })
     }
-    install_binary(&binary, &std::env::current_exe()?)?;
+    .await;
     let _ = std::fs::remove_dir_all(&temp);
-    Ok(UpdateOutcome {
-        version: latest,
-        asset: selected.name.to_string(),
-        sha256: selected.sha256,
-    })
+    result
 }
 
 fn previous_path(current_exe: &Path) -> std::path::PathBuf {
@@ -163,6 +204,34 @@ mod tests {
         assert_eq!(version_status("0.9.0", "0.10.0").unwrap(), (true, false));
         assert_eq!(version_status("1.0.0", "1.0.0").unwrap(), (false, false));
         assert_eq!(version_status("1.1.0", "1.0.9").unwrap(), (false, true));
+        // F-27: same version is a no-op; downgrade is rejected unless allowed.
+        assert_eq!(
+            check_update_allowed("0.5.0", "0.5.0", false).unwrap(),
+            false
+        );
+        assert!(check_update_allowed("0.5.0", "0.4.0", false).is_err());
+        assert_eq!(check_update_allowed("0.5.0", "0.4.0", true).unwrap(), true);
+        assert_eq!(check_update_allowed("0.5.0", "0.6.0", false).unwrap(), true);
+    }
+
+    #[test]
+    fn locates_nested_and_flattened_macos_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir_all(nested.join("bin")).unwrap();
+        std::fs::write(nested.join("bin/neosco-launcher"), b"bin").unwrap();
+        assert_eq!(
+            locate_extracted_binary(&nested, "bin/neosco-launcher").unwrap(),
+            nested.join("bin/neosco-launcher")
+        );
+
+        let flat = dir.path().join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("neosco-launcher"), b"bin").unwrap();
+        assert_eq!(
+            locate_extracted_binary(&flat, "bin/neosco-launcher").unwrap(),
+            flat.join("neosco-launcher")
+        );
     }
 
     #[test]

@@ -546,13 +546,13 @@ function settingsTab(app) {
       <div class="field"><label>Provider</label><input name="provider" value="${esc(app.provider || s.provider || 'postgresql')}"></div>
       <div class="field full"><label>JDBC URL</label><input name="url" value="${esc(s.url || '')}" placeholder="jdbc:postgresql://host:5432/database"></div>
       <div class="field"><label>Username</label><input name="username" value="${esc(s.username || '')}"></div>
-      <div class="field"><label>Password secret name</label><input name="passwordRef" value="${esc(s.passwordRef || '')}"></div>
+      <div class="field"><label>Password secret name</label><div style="display:flex;gap:8px;align-items:center"><input name="passwordRef" value="${esc(s.passwordRef || '')}" style="flex:1"><button class="btn sm" type="button" onclick="setDbPassword()">Set password</button></div></div>
       <div class="field"><label>Backup interval (hours)</label><input name="intervalHours" type="number" min="1" value="${esc(b.intervalHours || 24)}"></div>
       <div class="field"><label>Retention</label><input name="retention" type="number" min="1" value="${esc(b.retention || 7)}"></div>
       <div class="field full"><label class="check"><input name="backupEnabled" type="checkbox" ${b.enabled ? 'checked' : ''}> Scheduled backups</label></div>
       <div class="field full"><label class="check"><input name="encrypt" type="checkbox" ${b.encrypt ? 'checked' : ''}> Encrypt backups (password required per backup)</label></div>
-      <div class="field full"><label class="check"><input name="readOnly" type="checkbox" ${s.readOnly ? 'checked' : ''}> Read-only query console by default</label></div>
-    </div><div class="actions-row"><button class="btn primary" onclick="saveAppSettings()">Save settings</button><button class="btn" onclick="saveBackupPolicy()">Save backup policy</button></div>`;
+      <div class="field full"><label class="check"><input name="readOnly" type="checkbox" ${s.readOnly !== false ? 'checked' : ''}> Read-only query console by default</label></div>
+    </div><div class="actions-row"><button class="btn primary" onclick="saveAppSettings()">Save settings</button></div>`;
   }
   const env = Object.entries(s.env || {}).map(([key, value]) => `${key}=${value}`).join('\n');
   const currentSource = s.releaseSource || 'default';
@@ -663,18 +663,21 @@ async function refreshApps() {
   if (state.app) await renderDetail();
 }
 async function componentAction(action) {
+  if (!state.app) return;
   try {
-    await api(`/environments/${encodeURIComponent(state.environment)}/${action}`, { method: 'POST' });
+    await api(`/environments/${encodeURIComponent(state.environment)}/apps/${encodeURIComponent(state.app)}/${action}`, { method: 'POST' });
     await refreshApps();
-    toast(`${action} requested`);
+    toast(`${state.app} ${action} requested`);
   } catch (error) { toast(error.message, true); }
 }
 async function updateApp() {
-  const version = prompt('Version to install (blank = newest):', '');
+  const app = selectedApp();
+  const pinned = app?.settings?.version || '';
+  const version = prompt('Version to install (blank = latest in index):', pinned);
   if (version === null) return;
-  if (!confirm(`Update ${state.app} ${version ? 'to ' + version : 'to the newest release'}?`)) return;
+  if (!confirm(`Update ${state.app} ${version ? 'to ' + version : 'to the latest published release'}?`)) return;
   try {
-    await api(`/environments/${encodeURIComponent(state.environment)}/update`, { method: 'POST', body: JSON.stringify({ component: state.app, version: version || null }) });
+    await api(`/environments/${encodeURIComponent(state.environment)}/update`, { method: 'POST', body: JSON.stringify({ component: state.app, version: version.trim() || null }) });
     await refreshApps();
     toast('Update requested');
   } catch (error) { toast(error.message, true); }
@@ -697,7 +700,13 @@ async function saveAppSettings() {
     body.settings.username = document.querySelector('[name=username]').value.trim();
     body.settings.passwordRef = document.querySelector('[name=passwordRef]').value.trim();
     body.settings.readOnly = document.querySelector('[name=readOnly]').checked;
-    body.settings.backup = { ...(body.settings.backup || {}), encrypt: document.querySelector('[name=encrypt]').checked };
+    body.settings.backup = {
+      ...(body.settings.backup || {}),
+      enabled: document.querySelector('[name=backupEnabled]').checked,
+      intervalHours: Number(document.querySelector('[name=intervalHours]').value || 24),
+      retention: Number(document.querySelector('[name=retention]').value || 7),
+      encrypt: document.querySelector('[name=encrypt]').checked
+    };
     body.provider = body.settings.provider;
   } else {
     body.settings.releaseSource = document.querySelector('[name=releaseSource]').value;
@@ -714,9 +723,24 @@ async function saveAppSettings() {
     body.settings.env = env;
   }
   try {
-    await api(`/environments/${encodeURIComponent(state.environment)}/apps/${encodeURIComponent(app.name)}`, { method: 'PUT', body: JSON.stringify(body) });
+    const saved = await api(`/environments/${encodeURIComponent(state.environment)}/apps/${encodeURIComponent(app.name)}`, { method: 'PUT', body: JSON.stringify(body) });
     await refreshApps();
-    toast('Settings saved');
+    if (saved.restartRequired && saved.restartRequired.length) {
+      toast(`Settings saved. Restart required for: ${saved.restartRequired.join(', ')}`);
+    } else {
+      toast('Settings saved');
+    }
+  } catch (error) { toast(error.message, true); }
+}
+async function setDbPassword() {
+  const refInput = document.querySelector('[name=passwordRef]');
+  const secretName = (refInput?.value || selectedApp()?.name || '').trim();
+  if (!secretName) { toast('Enter a password secret name first', true); return; }
+  const value = prompt(`Set secret value for "${secretName}" (write-only):`, '');
+  if (value === null || !value) return;
+  try {
+    await api(`/environments/${encodeURIComponent(state.environment)}/secrets/${encodeURIComponent(secretName)}`, { method: 'PUT', body: JSON.stringify({ value }) });
+    toast(`Secret "${secretName}" saved`);
   } catch (error) { toast(error.message, true); }
 }
 async function saveAppMaintenance() {

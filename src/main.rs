@@ -20,6 +20,13 @@ enum AuthMode {
     Password,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum PublicStatusArg {
+    Full,
+    Minimal,
+    Off,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Inspect or change environment port blocks.
@@ -87,13 +94,8 @@ struct Args {
         global = true
     )]
     logs: PathBuf,
-    #[arg(
-        long,
-        env = "NEOSCO_PROXY_KEY",
-        default_value = "development-proxy-key",
-        global = true
-    )]
-    proxy_key: String,
+    #[arg(long, env = "NEOSCO_PROXY_KEY", global = true)]
+    proxy_key: Option<String>,
     #[arg(
         long,
         env = "NEOSCO_PUBLIC_SCHEME",
@@ -115,6 +117,8 @@ struct Args {
     update_launcher: bool,
     #[arg(long, env = "NEOSCO_LAUNCHER_ROLLBACK", default_value_t = false)]
     rollback_launcher: bool,
+    #[arg(long, env = "NEOSCO_LAUNCHER_ALLOW_DOWNGRADE", default_value_t = false)]
+    allow_downgrade: bool,
     #[arg(
         long,
         env = "NEOSCO_LAUNCHER_UPDATE_REPO",
@@ -140,12 +144,18 @@ struct Args {
     /// the control API open (use only on loopback).
     #[arg(long, env = "NEOSCO_LAUNCHER_AUTH", default_value = "none")]
     auth: AuthMode,
+    #[arg(long, env = "NEOSCO_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
+    allow_insecure_no_auth: bool,
+    #[arg(long, env = "NEOSCO_LAUNCHER_SETUP_TOKEN")]
+    setup_token: Option<String>,
+    #[arg(long, env = "NEOSCO_PUBLIC_STATUS", default_value = "full")]
+    public_status: PublicStatusArg,
     #[arg(long, env = "NEOSCO_TRUSTED_PROXIES", default_value = "")]
     trusted_proxies: String,
     #[arg(
         long,
         env = "NEOSCO_PORT_RANGE",
-        default_value = "41000-41999",
+        default_value = "20000-20999",
         global = true
     )]
     port_range: String,
@@ -186,6 +196,25 @@ async fn main() -> Result<()> {
         }
     }
 
+    if args.rollback_launcher {
+        let exe = std::env::current_exe()?;
+        neosco_launcher::launcher_update::rollback(&exe)?;
+        if let Ok(store) = neosco_launcher::store::Store::open(&args.state) {
+            let mut event = neosco_launcher::store::AuditEvent::new(
+                "cli",
+                "security",
+                "info",
+                "launcher.rolled_back",
+                "launcher binary rolled back to previous version",
+            );
+            event.details = Some(serde_json::json!({
+                "executable": exe.display().to_string(),
+            }));
+            let _ = store.append_event(&event);
+        }
+        println!("launcher rolled back to previous binary; restart the service to load it");
+        return Ok(());
+    }
     if args.check_launcher_update {
         let info = neosco_launcher::launcher_update::check(&args.update_repo, &args.update_channel)
             .await?;
@@ -197,8 +226,16 @@ async fn main() -> Result<()> {
             "updating the launcher from GitHub release repository {}",
             args.update_repo
         );
-        let outcome =
-            neosco_launcher::launcher_update::run(&args.update_repo, &args.update_channel).await?;
+        let outcome = neosco_launcher::launcher_update::run(
+            &args.update_repo,
+            &args.update_channel,
+            args.allow_downgrade,
+        )
+        .await?;
+        if outcome.already_current {
+            println!("launcher is already at version {}", outcome.version);
+            return Ok(());
+        }
         if let Ok(store) = neosco_launcher::store::Store::open(&args.state) {
             let mut event = neosco_launcher::store::AuditEvent::new(
                 "cli",
@@ -225,17 +262,43 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let address: SocketAddr = args.listen.parse()?;
+    let auth_required = args.auth == AuthMode::Password || args.admin_token.is_some();
+    if !auth_required && !address.ip().is_loopback() && !args.allow_insecure_no_auth {
+        bail!(
+            "refusing to listen on non-loopback address {address} with --auth none; set --auth password, NEOSCO_LAUNCHER_ADMIN_TOKEN, or pass --allow-insecure-no-auth"
+        );
+    }
+
     let store = Arc::new(Store::open(&args.state)?);
+    let _ = store.purge_expired_sessions();
     let master_key = load_master_key(&args.state.with_file_name("master.key"))?;
+    let proxy_key = match args.proxy_key.clone() {
+        Some(key) if !key.trim().is_empty() => {
+            if key == "development-proxy-key" && !address.ip().is_loopback() {
+                warn!("using literal development-proxy-key on a non-loopback listener");
+            }
+            key
+        }
+        _ => load_or_create_proxy_key(&args.state.with_file_name("proxy.key"))?,
+    };
     let port_range =
         neosco_launcher::ports::PortRange::parse(&args.port_range, args.port_block_size)?;
+    if let Some((eph_start, eph_end)) = port_range.overlaps_ephemeral() {
+        warn!(
+            range = %args.port_range,
+            eph_start,
+            eph_end,
+            "NEOSCO_PORT_RANGE overlaps the host OS ephemeral port range"
+        );
+    }
     let cookie_secure = args.public_scheme == "https";
     let release = release_client(&args)?;
     let mut supervisor = Supervisor::new(
         store,
         args.artifacts,
         args.logs,
-        args.proxy_key,
+        proxy_key,
         args.public_scheme,
     )?
     .with_secret_key(master_key)
@@ -243,6 +306,7 @@ async fn main() -> Result<()> {
     let has_env_release = release.is_some();
     if let Some(client) = release {
         supervisor = supervisor.with_release(client, args.drain_seconds);
+        supervisor.release_env_override = true;
     }
     // Saved UI settings fill in when the environment does not provide a full
     // client. Individual environment variables still override them.
@@ -253,6 +317,7 @@ async fn main() -> Result<()> {
     }
     if args.release_url.is_some() {
         supervisor.set_release_url(args.release_url.clone());
+        supervisor.release_env_override = true;
     }
     supervisor.listen = args.listen.clone();
     let supervisor = Arc::new(supervisor);
@@ -316,14 +381,22 @@ async fn main() -> Result<()> {
         .map(neosco_launcher::domain::parse_network)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| anyhow::anyhow!(error))?;
-    let app = neosco_launcher::api::build_app_full_with_auth(
+    let public_status_mode = match args.public_status {
+        PublicStatusArg::Full => neosco_launcher::api::PublicStatusMode::Full,
+        PublicStatusArg::Minimal => neosco_launcher::api::PublicStatusMode::Minimal,
+        PublicStatusArg::Off => neosco_launcher::api::PublicStatusMode::Off,
+    };
+    let app = neosco_launcher::api::build_app_with_options(
         supervisor.clone(),
-        args.admin_token.clone(),
-        args.auth == AuthMode::Password || args.admin_token.is_some(),
-        cookie_secure,
-        trusted_proxies,
+        neosco_launcher::api::AppOptions {
+            admin_token: args.admin_token.clone(),
+            auth_required,
+            cookie_secure,
+            trusted_proxies,
+            setup_token: args.setup_token.clone(),
+            public_status: public_status_mode,
+        },
     );
-    let address: SocketAddr = args.listen.parse()?;
     info!(%address, tls = args.tls_cert.is_some(), "Neosco launcher listening");
     info!(
         "child processes are not stopped when the launcher exits; they are re-adopted on restart"
@@ -332,7 +405,7 @@ async fn main() -> Result<()> {
     match (args.tls_cert, args.tls_key) {
         (Some(cert), Some(key)) => {
             if let Some(path) = &args.address_file {
-                std::fs::write(path, address.to_string())?;
+                write_atomic(path, &address.to_string())?;
             }
             let _ = rustls::crypto::ring::default_provider().install_default();
             let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
@@ -351,7 +424,7 @@ async fn main() -> Result<()> {
             let listener = tokio::net::TcpListener::bind(address).await?;
             let local = listener.local_addr()?;
             if let Some(path) = &args.address_file {
-                std::fs::write(path, local.to_string())?;
+                write_atomic(path, &local.to_string())?;
             }
             let mut listening = neosco_launcher::store::AuditEvent::new(
                 "system",
@@ -402,11 +475,15 @@ impl Drop for RuntimeGuard {
 fn cli_supervisor(args: &Args) -> Result<Supervisor> {
     let store = Arc::new(Store::open(&args.state)?);
     let range = neosco_launcher::ports::PortRange::parse(&args.port_range, args.port_block_size)?;
+    let proxy_key = args
+        .proxy_key
+        .clone()
+        .unwrap_or_else(|| "cli-proxy-key".to_string());
     let mut supervisor = Supervisor::new(
         store,
         args.artifacts.clone(),
         args.logs.clone(),
-        args.proxy_key.clone(),
+        proxy_key,
         args.public_scheme.clone(),
     )?
     .with_port_range(range);
@@ -474,6 +551,58 @@ fn release_client(args: &Args) -> Result<Option<ReleaseClient>> {
     Ok(Some(ReleaseClient::new(url, repo, token)?))
 }
 
+fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file"),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&temp, content)?;
+    std::fs::rename(&temp, path)?;
+    Ok(())
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
+fn load_or_create_proxy_key(path: &Path) -> Result<String> {
+    if path.exists() {
+        let value = std::fs::read_to_string(path)?.trim().to_string();
+        if !value.is_empty() {
+            return Ok(value);
+        }
+    }
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let key = hex::encode(bytes);
+    write_private_bytes(path, format!("{key}\n").as_bytes())?;
+    Ok(key)
+}
+
 fn load_master_key(path: &Path) -> Result<[u8; 32]> {
     if let Ok(encoded) = std::env::var("NEOSCO_LAUNCHER_MASTER_KEY") {
         let decoded = STANDARD
@@ -491,14 +620,7 @@ fn load_master_key(path: &Path) -> Result<[u8; 32]> {
     }
     let mut key = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut key);
-    std::fs::write(path, key)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(path)?.permissions();
-        permissions.set_mode(0o600);
-        std::fs::set_permissions(path, permissions)?;
-    }
+    write_private_bytes(path, &key)?;
     Ok(key)
 }
 

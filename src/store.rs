@@ -278,6 +278,9 @@ impl Store {
                 state TEXT NOT NULL,
                 health TEXT,
                 started_at TEXT,
+                desired_state TEXT,
+                proc_boot_id TEXT,
+                proc_start_time INTEGER,
                 PRIMARY KEY (slug, component),
                 FOREIGN KEY (slug) REFERENCES environments(slug) ON DELETE CASCADE
             );
@@ -286,7 +289,8 @@ impl Store {
                 name TEXT NOT NULL,
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                PRIMARY KEY (slug, name)
+                PRIMARY KEY (slug, name),
+                FOREIGN KEY (slug) REFERENCES environments(slug) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS backup_policy (
                 slug TEXT PRIMARY KEY,
@@ -337,7 +341,8 @@ impl Store {
                 slug TEXT NOT NULL,
                 component TEXT NOT NULL,
                 artifact_dir TEXT NOT NULL,
-                PRIMARY KEY (slug, component)
+                PRIMARY KEY (slug, component),
+                FOREIGN KEY (slug) REFERENCES environments(slug) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -393,6 +398,23 @@ impl Store {
             .any(|column| column == "port_base")
         {
             conn.execute("ALTER TABLE environments ADD COLUMN port_base INTEGER", [])?;
+        }
+        let component_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(components)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        for (column, definition) in [
+            ("desired_state", "TEXT"),
+            ("proc_boot_id", "TEXT"),
+            ("proc_start_time", "INTEGER"),
+        ] {
+            if !component_columns.iter().any(|existing| existing == column) {
+                conn.execute(
+                    &format!("ALTER TABLE components ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
         }
         let policy_columns: Vec<String> = conn
             .prepare("PRAGMA table_info(backup_policy)")?
@@ -525,6 +547,30 @@ impl Store {
             params![token_hash],
         )?;
         Ok(())
+    }
+
+    pub fn purge_expired_sessions(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare("SELECT token_hash, expires_at FROM launcher_sessions")?;
+        let rows: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(statement);
+        let current = Utc::now();
+        let mut removed = 0usize;
+        for (token_hash, expires_at) in rows {
+            let expired = DateTime::parse_from_rfc3339(&expires_at)
+                .map(|expires| expires.with_timezone(&Utc) <= current)
+                .unwrap_or(true);
+            if expired {
+                removed += conn.execute(
+                    "DELETE FROM launcher_sessions WHERE token_hash = ?1",
+                    params![token_hash],
+                )?;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -671,8 +717,25 @@ impl Store {
     }
 
     pub fn delete_environment(&self, slug: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM environments WHERE slug = ?1", params![slug])?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM secrets WHERE slug = ?1", params![slug])?;
+        tx.execute(
+            "DELETE FROM component_previous WHERE slug = ?1",
+            params![slug],
+        )?;
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1 OR key = ?2 OR key = ?3 OR key LIKE ?4 OR key LIKE ?5",
+            params![
+                format!("backup.salt.{slug}"),
+                format!("backup.key_check.{slug}"),
+                format!("apps.seeded.{slug}"),
+                format!("app.backup.last.{slug}.%"),
+                format!("backup.attempt.{slug}%"),
+            ],
+        )?;
+        tx.execute("DELETE FROM environments WHERE slug = ?1", params![slug])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -758,6 +821,95 @@ impl Store {
             .find(|runtime| runtime.component == component))
     }
 
+    pub fn set_component_desired_state(
+        &self,
+        slug: &str,
+        component: &str,
+        state: Option<DesiredState>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let value = state.map(|s| s.as_str());
+        let updated = conn.execute(
+            "UPDATE components SET desired_state = ?3 WHERE slug = ?1 AND component = ?2",
+            params![slug, component, value],
+        )?;
+        if updated == 0 {
+            conn.execute(
+                r#"INSERT INTO components
+                     (slug, component, enabled, state, desired_state)
+                   VALUES (?1, ?2, 1, 'STOPPED', ?3)"#,
+                params![slug, component, value],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_component_desired_state(
+        &self,
+        slug: &str,
+        component: &str,
+    ) -> Result<Option<DesiredState>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT desired_state FROM components WHERE slug = ?1 AND component = ?2",
+                params![slug, component],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.flatten().map(|value| parse_desired(&value)))
+    }
+
+    pub fn clear_environment_component_desired_states(&self, slug: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE components SET desired_state = NULL WHERE slug = ?1",
+            params![slug],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_component_proc_identity(
+        &self,
+        slug: &str,
+        component: &str,
+        boot_id: Option<&str>,
+        start_time: Option<u64>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE components SET proc_boot_id = ?3, proc_start_time = ?4 WHERE slug = ?1 AND component = ?2",
+            params![slug, component, boot_id, start_time.map(|v| v as i64)],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_component_proc_identity(
+        &self,
+        slug: &str,
+        component: &str,
+    ) -> Result<Option<(Option<String>, Option<u64>)>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT proc_boot_id, proc_start_time FROM components WHERE slug = ?1 AND component = ?2",
+                params![slug, component],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(boot, start)| (boot, start.and_then(|v| u64::try_from(v).ok()))))
+    }
+
+    pub fn clear_stale_boot_pids(&self, current_boot_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE components SET pid = NULL, proc_boot_id = NULL, proc_start_time = NULL
+             WHERE pid IS NOT NULL AND proc_boot_id IS NOT NULL AND proc_boot_id != ?1",
+            params![current_boot_id],
+        )?;
+        Ok(changed)
+    }
+
     pub fn set_secret(&self, slug: &str, name: &str, encrypted: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -826,6 +978,9 @@ impl Store {
     }
 
     pub fn get_app(&self, slug: &str, name: &str) -> Result<Option<AppRecord>> {
+        if self.get_environment(slug)?.is_some() {
+            self.ensure_default_apps(slug)?;
+        }
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
@@ -901,33 +1056,45 @@ impl Store {
     }
 
     fn ensure_default_apps(&self, slug: &str) -> Result<()> {
-        let count: i64 = {
-            let conn = self.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT COUNT(*) FROM apps WHERE environment_slug = ?1",
-                params![slug],
+        let seeded_key = format!("apps.seeded.{slug}");
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let already_seeded: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![&seeded_key],
                 |row| row.get(0),
-            )?
-        };
-        if count > 0 {
+            )
+            .optional()?;
+        if already_seeded.is_some() {
             return Ok(());
         }
-        let record = self
-            .get_environment(slug)?
-            .ok_or_else(|| anyhow::anyhow!("unknown environment {slug}"))?;
-        let now = now();
-        let provider = infer_database_provider(&record.document.database.url);
-        let database = AppRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            environment_slug: slug.to_string(),
-            name: "main".into(),
-            kind: "database".into(),
-            provider: Some(provider.clone()),
-            settings: serde_json::json!({
+
+        let document_json: Option<String> = tx
+            .query_row(
+                "SELECT document FROM environments WHERE slug = ?1",
+                params![slug],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(document_json) = document_json else {
+            anyhow::bail!("unknown environment {slug}");
+        };
+        let document: EnvironmentDocument = serde_json::from_str(&document_json)?;
+
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM apps WHERE environment_slug = ?1",
+            params![slug],
+            |row| row.get(0),
+        )?;
+        let timestamp = now();
+        if count == 0 {
+            let provider = infer_database_provider(&document.database.url);
+            let db_settings = serde_json::to_string(&serde_json::json!({
                 "provider": provider,
-                "url": record.document.database.url,
-                "username": record.document.database.username,
-                "passwordRef": record.document.database.password_ref,
+                "url": document.database.url,
+                "username": document.database.username,
+                "passwordRef": document.database.password_ref,
                 "readOnly": true,
                 "backup": {
                     "enabled": false,
@@ -936,36 +1103,113 @@ impl Store {
                     "beforeDeploy": false,
                     "encrypt": false
                 }
-            }),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        };
-        self.insert_app(&database)?;
-        for (name, component) in &record.document.components {
-            let app = AppRecord {
-                id: uuid::Uuid::new_v4().to_string(),
-                environment_slug: slug.to_string(),
-                name: name.clone(),
-                kind: "process".into(),
-                provider: None,
-                settings: serde_json::json!({
+            }))?;
+            tx.execute(
+                r#"INSERT OR IGNORE INTO apps
+                   (id, environment_slug, name, kind, provider, settings, created_at, updated_at)
+                   VALUES (?1, ?2, 'main', 'database', ?3, ?4, ?5, ?5)"#,
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    slug,
+                    provider,
+                    db_settings,
+                    &timestamp
+                ],
+            )?;
+            for (name, component) in &document.components {
+                let mut env_map = serde_json::Map::new();
+                for (key, value) in &component.config {
+                    if key != "healthPath" {
+                        env_map.insert(key.clone(), value.clone());
+                    }
+                }
+                let health_path = component
+                    .config
+                    .get("healthPath")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("/");
+                let channel = match component.channel.unwrap_or(document.channel) {
+                    crate::domain::Channel::Preview => "preview",
+                    crate::domain::Channel::Stable => "stable",
+                };
+                let app_settings = serde_json::to_string(&serde_json::json!({
                     "releaseSource": "default",
-                    "channel": match component.channel {
-                        Some(crate::domain::Channel::Preview) => "preview",
-                        _ => "stable",
-                    },
+                    "channel": channel,
                     "version": component.version,
                     "contextPath": format!("/{slug}/{name}/"),
                     "deployment": "blue-green",
-                    "healthPath": "/",
-                    "env": {},
+                    "healthPath": health_path,
+                    "env": env_map,
                     "secrets": []
-                }),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            };
-            self.insert_app(&app)?;
+                }))?;
+                tx.execute(
+                    r#"INSERT OR IGNORE INTO apps
+                       (id, environment_slug, name, kind, provider, settings, created_at, updated_at)
+                       VALUES (?1, ?2, ?3, 'process', NULL, ?4, ?5, ?5)"#,
+                    params![uuid::Uuid::new_v4().to_string(), slug, name, app_settings, &timestamp],
+                )?;
+            }
+        } else {
+            // One-time backfill for previously seeded apps whose env was empty while
+            // component.config had keys (F-05 migration).
+            let mut stmt = tx.prepare(
+                "SELECT name, settings FROM apps WHERE environment_slug = ?1 AND kind IN ('process', 'static')",
+            )?;
+            let existing_apps: Vec<(String, String)> = stmt
+                .query_map(params![slug], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(Result::ok)
+                .collect();
+            drop(stmt);
+            for (name, raw_settings) in existing_apps {
+                let Some(component) = document.components.get(&name) else {
+                    continue;
+                };
+                if component.config.is_empty() {
+                    continue;
+                }
+                let Ok(mut settings) = serde_json::from_str::<serde_json::Value>(&raw_settings)
+                else {
+                    continue;
+                };
+                let env_empty = settings
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .map(|m| m.is_empty())
+                    .unwrap_or(true);
+                if env_empty {
+                    let mut env_map = serde_json::Map::new();
+                    for (key, value) in &component.config {
+                        if key != "healthPath" {
+                            env_map.insert(key.clone(), value.clone());
+                        }
+                    }
+                    if let Some(obj) = settings.as_object_mut() {
+                        if !env_map.is_empty() {
+                            obj.insert("env".into(), serde_json::Value::Object(env_map));
+                        }
+                        if let Some(hp) =
+                            component.config.get("healthPath").and_then(|v| v.as_str())
+                        {
+                            obj.insert(
+                                "healthPath".into(),
+                                serde_json::Value::String(hp.to_string()),
+                            );
+                        }
+                        let updated = serde_json::to_string(&settings)?;
+                        tx.execute(
+                            "UPDATE apps SET settings = ?3, updated_at = ?4 WHERE environment_slug = ?1 AND name = ?2",
+                            params![slug, name, updated, &timestamp],
+                        )?;
+                    }
+                }
+            }
         }
+
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+            params![&seeded_key],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

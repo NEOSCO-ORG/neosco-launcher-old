@@ -258,7 +258,7 @@ async fn static_update_and_rollback_switch_atomically() {
             "http".into(),
         )
         .unwrap()
-        .with_port_range(test_range(43000))
+        .with_port_range(test_range(23000))
         .with_release(
             ReleaseClient::new(release_url, "site-test".into(), "release-token".into()).unwrap(),
             0,
@@ -485,7 +485,7 @@ async fn app_update_is_blue_green_and_rollback_restores_previous() {
             "http".into(),
         )
         .unwrap()
-        .with_port_range(test_range(43008))
+        .with_port_range(test_range(23008))
         .with_release(
             ReleaseClient::new(release_url, "site-test".into(), "release-token".into()).unwrap(),
             1,
@@ -615,7 +615,7 @@ async fn rollback_api_returns_409_when_schema_is_too_new() {
     let supervisor = Arc::new(
         Supervisor::new(store, artifacts.clone(), logs, "key".into(), "http".into())
             .unwrap()
-            .with_port_range(test_range(43016))
+            .with_port_range(test_range(23016))
             .with_release(
                 ReleaseClient::new(release_url, "site-test".into(), "release-token".into())
                     .unwrap(),

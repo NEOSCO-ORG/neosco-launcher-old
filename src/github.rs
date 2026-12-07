@@ -45,7 +45,8 @@ pub struct UpdateAsset {
 impl GithubReleases {
     pub fn new(owner: &str, repo: &str) -> Result<Self> {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(120))
             .user_agent("neosco-launcher")
             .build()?;
         Ok(Self {

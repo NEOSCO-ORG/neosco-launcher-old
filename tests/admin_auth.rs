@@ -86,7 +86,11 @@ async fn launcher_admin_token_protects_api_and_ui() {
         .next()
         .unwrap()
         .to_string();
-    assert!(cookie.starts_with("neosco_launcher=admin-secret"));
+    assert!(cookie.starts_with("neosco_launcher="));
+    assert_ne!(
+        cookie, "neosco_launcher=admin-secret",
+        "token login must issue a revocable session cookie, not the raw admin token"
+    );
 
     let response = client
         .get(format!("{base}/neosco-launcher/api/v1/status"))
@@ -98,6 +102,7 @@ async fn launcher_admin_token_protects_api_and_ui() {
 
     let response = client
         .post(format!("{base}/neosco-launcher/logout"))
+        .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
@@ -108,6 +113,15 @@ async fn launcher_admin_token_protects_api_and_ui() {
         .and_then(|value| value.to_str().ok())
         .unwrap()
         .contains("Max-Age=0"));
+
+    // F-31: Revoked cookie from token login must no longer authenticate after logout.
+    let response = client
+        .get(format!("{base}/neosco-launcher/api/v1/status"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
 
     server.abort();
 }

@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -119,15 +119,21 @@ pub struct Supervisor {
     pub public_scheme: String,
     release: RwLock<Option<ReleaseClient>>,
     release_url: RwLock<Option<String>>,
+    pub release_env_override: bool,
     pub drain_seconds: u64,
     pub port_range: PortRange,
     pub listen: String,
     port_lock: std::sync::Mutex<()>,
+    env_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    op_locks: std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    static_manifest_cache: RwLock<HashMap<PathBuf, (PathBuf, bool)>>,
     pub secrets: SecretBox,
     client: reqwest::Client,
+    proxy_client: reqwest::Client,
     events: broadcast::Sender<LauncherEvent>,
     restart_after: tokio::sync::Mutex<HashMap<String, Instant>>,
     restart_counts: tokio::sync::Mutex<HashMap<String, u32>>,
+    gave_up: tokio::sync::Mutex<HashSet<String>>,
     backup_keys: std::sync::Mutex<HashMap<String, [u8; 32]>>,
 }
 
@@ -151,17 +157,27 @@ impl Supervisor {
             public_scheme,
             release: RwLock::new(None),
             release_url: RwLock::new(None),
+            release_env_override: false,
             drain_seconds: 2,
             port_range: PortRange::from_env()?,
             listen: "127.0.0.1:8080".into(),
             port_lock: std::sync::Mutex::new(()),
+            env_locks: std::sync::Mutex::new(HashMap::new()),
+            op_locks: std::sync::Mutex::new(HashMap::new()),
+            static_manifest_cache: RwLock::new(HashMap::new()),
             secrets: SecretBox::random(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            proxy_client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             events,
             restart_after: tokio::sync::Mutex::new(HashMap::new()),
             restart_counts: tokio::sync::Mutex::new(HashMap::new()),
+            gave_up: tokio::sync::Mutex::new(HashSet::new()),
             backup_keys: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -357,13 +373,31 @@ impl Supervisor {
             .and_then(|value| value.as_array())
             .map(|value| !value.is_empty())
             .unwrap_or(false);
+        let ephemeral_overlap = self.port_range.overlaps_ephemeral();
+        let port_status = if port_conflicts || ephemeral_overlap.is_some() {
+            "warn"
+        } else {
+            "ok"
+        };
+        let mut port_detail = report;
+        if let Some((eph_start, eph_end)) = ephemeral_overlap {
+            if let Some(obj) = port_detail.as_object_mut() {
+                obj.insert(
+                    "ephemeralOverlapWarning".into(),
+                    serde_json::json!(format!(
+                        "port range {}-{} overlaps OS ephemeral range {eph_start}-{eph_end}; set NEOSCO_PORT_RANGE outside the ephemeral range",
+                        self.port_range.start, self.port_range.end
+                    )),
+                );
+            }
+        }
         checks.push(serde_json::json!({
             "name": "ports",
-            "status": if port_conflicts { "warn" } else { "ok" },
-            "detail": report,
+            "status": port_status,
+            "detail": port_detail,
         }));
         checks.push(serde_json::json!({
-            "name": "artifact_keeper",
+            "name": "release_source",
             "status": if self.release_client().is_some() { "ok" } else { "warn" },
             "detail": self.release_url().unwrap_or_else(|| "not configured".into()),
         }));
@@ -721,6 +755,100 @@ impl Supervisor {
         Ok((client, source_name))
     }
 
+    fn component_lock(&self, slug: &str, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.op_locks
+            .lock()
+            .unwrap()
+            .entry((slug.to_string(), name.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn env_lock(&self, slug: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.env_locks
+            .lock()
+            .unwrap()
+            .entry(slug.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn try_lock_component(
+        &self,
+        slug: &str,
+        name: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.component_lock(slug, name)
+            .try_lock_owned()
+            .map_err(|_| anyhow!("busy: operation already in progress for {slug}/{name}"))
+    }
+
+    fn try_lock_environment(
+        &self,
+        slug: &str,
+    ) -> Result<(
+        tokio::sync::OwnedMutexGuard<()>,
+        Vec<tokio::sync::OwnedMutexGuard<()>>,
+    )> {
+        let env_guard = self
+            .env_lock(slug)
+            .try_lock_owned()
+            .map_err(|_| anyhow!("busy: operation already in progress for {slug}"))?;
+        let mut names = std::collections::BTreeSet::new();
+        if let Ok(Some(record)) = self.store.get_environment(slug) {
+            for name in record.document.components.keys() {
+                names.insert(name.clone());
+            }
+        }
+        if let Ok(runtimes) = self.store.list_components(slug) {
+            for runtime in runtimes {
+                names.insert(runtime.component);
+            }
+        }
+        let mut guards = Vec::with_capacity(names.len());
+        for name in names {
+            guards.push(self.try_lock_component(slug, &name)?);
+        }
+        Ok((env_guard, guards))
+    }
+
+    fn is_expected_process(&self, slug: &str, name: &str, pid: u32) -> bool {
+        if !process_alive(pid) {
+            return false;
+        }
+        let Ok(Some((stored_boot, stored_start))) =
+            self.store.get_component_proc_identity(slug, name)
+        else {
+            return true;
+        };
+        if let (Some(expected_boot), Some(actual_boot)) = (stored_boot, current_boot_id()) {
+            if expected_boot != actual_boot {
+                return false;
+            }
+        }
+        if let (Some(expected_start), Some(actual_start)) = (stored_start, process_start_time(pid))
+        {
+            if expected_start != actual_start {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_proc_identity(&self, slug: &str, name: &str, pid: u32) {
+        let boot = current_boot_id();
+        let start = process_start_time(pid);
+        let _ = self
+            .store
+            .set_component_proc_identity(slug, name, boot.as_deref(), start);
+    }
+
+    fn clear_proc_identity(&self, slug: &str, name: &str) {
+        let _ = self
+            .store
+            .set_component_proc_identity(slug, name, None, None);
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<LauncherEvent> {
         self.events.subscribe()
     }
@@ -782,9 +910,7 @@ impl Supervisor {
         {
             let temp = component_dir.join(format!(".current-{}", uuid::Uuid::new_v4()));
             std::os::unix::fs::symlink(target, &temp)?;
-            if current.exists() {
-                let _ = std::fs::remove_file(&current);
-            }
+            // POSIX rename atomically replaces an existing symlink without an unlink window.
             std::fs::rename(&temp, &current)?;
         }
         #[cfg(not(unix))]
@@ -811,6 +937,7 @@ impl Supervisor {
 
     /// One deterministic health pass, also used by tests.
     pub async fn check_once(&self) -> Result<()> {
+        const MAX_RESTART_ATTEMPTS: u32 = 10;
         for record in self.store.list_environments()? {
             if record.desired_state != DesiredState::Running {
                 continue;
@@ -824,20 +951,42 @@ impl Supervisor {
                 if !enabled {
                     continue;
                 }
+                if self.store.get_component_desired_state(&record.slug, name)?
+                    == Some(DesiredState::Stopped)
+                {
+                    continue;
+                }
+                let Ok(_guard) = self.component_lock(&record.slug, name).try_lock_owned() else {
+                    continue;
+                };
                 let Some(runtime) = self.store.get_component(&record.slug, name)? else {
                     continue;
                 };
-                let Some(pid) = runtime.pid else {
+                if runtime.state == ComponentState::Serving {
                     continue;
-                };
+                }
                 let key = format!("{}:{name}", record.slug);
-                if process_alive(pid) && runtime.port.map(port_open).unwrap_or(false) {
-                    self.restart_counts.lock().await.remove(&key);
+                if let Some(pid) = runtime.pid {
+                    if self.is_expected_process(&record.slug, name, pid)
+                        && runtime.port.map(port_open).unwrap_or(false)
+                    {
+                        self.restart_counts.lock().await.remove(&key);
+                        self.restart_after.lock().await.remove(&key);
+                        self.gave_up.lock().await.remove(&key);
+                        continue;
+                    }
+                } else if runtime.state != ComponentState::Failed
+                    || !self.artifact_path_exists(&record.slug, name)
+                {
+                    continue;
+                }
+
+                if self.gave_up.lock().await.contains(&key) {
                     continue;
                 }
 
                 let now = Instant::now();
-                let delay = {
+                let (attempt, delay) = {
                     let mut guard = self.restart_after.lock().await;
                     if guard.get(&key).is_some_and(|next| *next > now) {
                         continue;
@@ -845,16 +994,39 @@ impl Supervisor {
                     let mut counts = self.restart_counts.lock().await;
                     let attempt = counts.entry(key.clone()).or_insert(0);
                     *attempt += 1;
-                    let delay = restart_backoff(*attempt);
+                    let count = *attempt;
+                    let delay = restart_backoff(count);
                     guard.insert(key.clone(), now + delay);
-                    delay
+                    (count, delay)
                 };
 
+                if attempt > MAX_RESTART_ATTEMPTS {
+                    self.gave_up.lock().await.insert(key);
+                    self.store.update_component_state(
+                        &record.slug,
+                        name,
+                        ComponentState::Failed,
+                        Some("DOWN"),
+                    )?;
+                    self.emit(
+                        Some(&record.slug),
+                        "component.gave_up",
+                        &format!(
+                            "{name} exceeded {MAX_RESTART_ATTEMPTS} consecutive restart attempts; stopping retries"
+                        ),
+                    );
+                    continue;
+                }
+
+                let pid_label = runtime
+                    .pid
+                    .map(|p| format!("pid {p}"))
+                    .unwrap_or_else(|| "no pid".to_string());
                 self.emit(
                     Some(&record.slug),
                     "component.crashed",
                     &format!(
-                        "{name} pid {pid} is not healthy; restarting in {}s",
+                        "{name} {pid_label} is not healthy (attempt {attempt}/{MAX_RESTART_ATTEMPTS}); next retry backoff {}s",
                         delay.as_secs()
                     ),
                 );
@@ -874,6 +1046,10 @@ impl Supervisor {
 
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    pub fn proxy_client(&self) -> &reqwest::Client {
+        &self.proxy_client
     }
 
     pub fn audit(&self, event: crate::store::AuditEvent) {
@@ -905,11 +1081,18 @@ impl Supervisor {
     }
 
     pub async fn reconcile(&self) -> Result<()> {
+        if let Some(boot_id) = current_boot_id() {
+            if let Ok(cleared) = self.store.clear_stale_boot_pids(&boot_id) {
+                if cleared > 0 {
+                    info!(cleared, "cleared stale PIDs from previous host boot");
+                }
+            }
+        }
         for record in self.store.list_environments()? {
             match record.desired_state {
                 DesiredState::Running => {
                     info!(slug = %record.slug, "reconciling running environment");
-                    if let Err(error) = self.start_environment(&record.slug).await {
+                    if let Err(error) = self.start_environment_inner(&record.slug, true).await {
                         warn!(slug = %record.slug, %error, "environment reconciliation failed");
                     }
                 }
@@ -925,11 +1108,24 @@ impl Supervisor {
     }
 
     pub async fn start_environment(&self, slug: &str) -> Result<()> {
+        self.start_environment_inner(slug, false).await
+    }
+
+    async fn start_environment_inner(
+        &self,
+        slug: &str,
+        respect_component_stops: bool,
+    ) -> Result<()> {
+        let _locks = self.try_lock_environment(slug)?;
         let record = self
             .store
             .get_environment(slug)?
             .ok_or_else(|| anyhow!("unknown environment {slug}"))?;
         self.store.set_desired_state(slug, DesiredState::Running)?;
+        if !respect_component_stops {
+            self.store
+                .clear_environment_component_desired_states(slug)?;
+        }
 
         let mut errors = Vec::new();
         for name in record.document.components.keys() {
@@ -938,7 +1134,10 @@ impl Supervisor {
                 .component(name)
                 .map(|component| component.enabled)
                 .unwrap_or(false);
-            let result = if enabled {
+            let component_stopped = respect_component_stops
+                && self.store.get_component_desired_state(slug, name)?
+                    == Some(DesiredState::Stopped);
+            let result = if enabled && !component_stopped {
                 self.start_component(&record, name).await
             } else {
                 self.stop_component(slug, name).await
@@ -962,7 +1161,89 @@ impl Supervisor {
         }
     }
 
+    pub async fn start_app_component(&self, slug: &str, name: &str) -> Result<ComponentRuntime> {
+        let _guard = self.try_lock_component(slug, name)?;
+        let record = self
+            .store
+            .get_environment(slug)?
+            .ok_or_else(|| anyhow!("unknown environment {slug}"))?;
+        let Some(component) = record.document.component(name) else {
+            bail!("environment {slug} has no component {name}");
+        };
+        if !component.enabled {
+            bail!("component {name} is disabled in {slug}");
+        }
+        self.store
+            .set_component_desired_state(slug, name, Some(DesiredState::Running))?;
+        let key = format!("{slug}:{name}");
+        self.restart_counts.lock().await.remove(&key);
+        self.restart_after.lock().await.remove(&key);
+        self.gave_up.lock().await.remove(&key);
+        self.start_component(&record, name).await?;
+        self.store
+            .get_component(slug, name)?
+            .ok_or_else(|| anyhow!("component {name} missing after start"))
+    }
+
+    pub async fn stop_app_component(&self, slug: &str, name: &str) -> Result<ComponentRuntime> {
+        let _guard = self.try_lock_component(slug, name)?;
+        let record = self
+            .store
+            .get_environment(slug)?
+            .ok_or_else(|| anyhow!("unknown environment {slug}"))?;
+        if record.document.component(name).is_none() {
+            bail!("environment {slug} has no component {name}");
+        }
+        self.store
+            .set_component_desired_state(slug, name, Some(DesiredState::Stopped))?;
+        self.stop_component(slug, name).await?;
+        if let Some(runtime) = self.store.get_component(slug, name)? {
+            Ok(runtime)
+        } else {
+            let stopped = ComponentRuntime {
+                slug: slug.to_string(),
+                component: name.to_string(),
+                enabled: true,
+                version: None,
+                artifact_dir: None,
+                port: None,
+                pid: None,
+                state: ComponentState::Stopped,
+                health: None,
+                started_at: None,
+            };
+            self.store.upsert_component(&stopped)?;
+            Ok(stopped)
+        }
+    }
+
+    pub async fn restart_app_component(&self, slug: &str, name: &str) -> Result<ComponentRuntime> {
+        let _guard = self.try_lock_component(slug, name)?;
+        let record = self
+            .store
+            .get_environment(slug)?
+            .ok_or_else(|| anyhow!("unknown environment {slug}"))?;
+        let Some(component) = record.document.component(name) else {
+            bail!("environment {slug} has no component {name}");
+        };
+        if !component.enabled {
+            bail!("component {name} is disabled in {slug}");
+        }
+        self.store
+            .set_component_desired_state(slug, name, Some(DesiredState::Running))?;
+        let key = format!("{slug}:{name}");
+        self.restart_counts.lock().await.remove(&key);
+        self.restart_after.lock().await.remove(&key);
+        self.gave_up.lock().await.remove(&key);
+        self.stop_component(slug, name).await?;
+        self.start_component(&record, name).await?;
+        self.store
+            .get_component(slug, name)?
+            .ok_or_else(|| anyhow!("component {name} missing after restart"))
+    }
+
     pub async fn stop_environment(&self, slug: &str) -> Result<()> {
+        let _locks = self.try_lock_environment(slug)?;
         let record = self
             .store
             .get_environment(slug)?
@@ -982,6 +1263,7 @@ impl Supervisor {
         let artifact_dir = self.artifact_dir(slug, name);
         let manifest = load_manifest(&artifact_dir)?;
         ensure_component(&manifest, name)?;
+        validate_runtime_manifest(&artifact_dir, &manifest)?;
 
         match &manifest.artifact.runtime {
             RuntimeSpec::Static { .. } => {
@@ -995,13 +1277,16 @@ impl Supervisor {
             } => {
                 if let Some(existing) = self.store.get_component(slug, name)? {
                     if let Some(pid) = existing.pid {
-                        if process_alive(pid) && existing.port.map(port_open).unwrap_or(false) {
+                        if self.is_expected_process(slug, name, pid)
+                            && existing.port.map(port_open).unwrap_or(false)
+                        {
                             self.store.update_component_state(
                                 slug,
                                 name,
                                 ComponentState::Running,
                                 Some("UP"),
                             )?;
+                            self.record_proc_identity(slug, name, pid);
                             self.record_compat(slug, name, &manifest)?;
                             self.emit(
                                 Some(slug),
@@ -1010,8 +1295,13 @@ impl Supervisor {
                             );
                             return Ok(());
                         }
-                        warn!(slug, component = %name, pid, "stale component process; restarting");
-                        let _ = terminate_process(pid, *stop_timeout_seconds).await;
+                        if self.is_expected_process(slug, name, pid) {
+                            warn!(slug, component = %name, pid, "stale component process; restarting");
+                            let _ = terminate_process(pid, *stop_timeout_seconds).await;
+                        } else {
+                            warn!(slug, component = %name, pid, "ignoring stale or reused pid from prior boot");
+                        }
+                        self.clear_proc_identity(slug, name);
                     }
                 }
 
@@ -1029,6 +1319,7 @@ impl Supervisor {
                     started_at: Some(now()),
                 };
                 self.store.upsert_component(&runtime)?;
+                self.record_proc_identity(slug, name, spawned.pid);
                 self.record_compat(slug, name, &manifest)?;
                 self.emit(
                     Some(slug),
@@ -1139,6 +1430,7 @@ impl Supervisor {
             working_directory,
             health_path,
             stop_timeout_seconds,
+            startup_timeout_seconds,
             ..
         } = &manifest.artifact.runtime
         else {
@@ -1172,10 +1464,12 @@ impl Supervisor {
             }
         }
 
+        let log_path = self.log_path(slug, name);
+        rotate_log_if_needed(&log_path);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.log_path(slug, name))
+            .open(&log_path)
             .with_context(|| format!("open log for {slug}/{name}"))?;
 
         let expanded = expand_arguments(arguments, port, slug, name);
@@ -1204,7 +1498,7 @@ impl Supervisor {
             command.process_group(0);
         }
 
-        let child = command
+        let mut child = command
             .spawn()
             .with_context(|| format!("spawn {slug}/{name} from {}", executable_path.display()))?;
         let pid = child
@@ -1225,7 +1519,17 @@ impl Supervisor {
             .map(str::to_string)
             .or_else(|| health_path.clone())
             .unwrap_or_else(|| "/".to_string());
-        if let Err(error) = self.wait_health(port, &path).await {
+        if let Err(error) = self
+            .wait_health(
+                slug,
+                name,
+                port,
+                &path,
+                &mut child,
+                *startup_timeout_seconds,
+            )
+            .await
+        {
             let _ = terminate_process(pid, *stop_timeout_seconds).await;
             self.emit(
                 Some(slug),
@@ -1248,17 +1552,19 @@ impl Supervisor {
         name: &str,
         version: Option<String>,
     ) -> Result<ComponentRuntime> {
+        self.update_component_with_options(slug, name, version, false, false)
+            .await
+    }
+
+    pub async fn update_environment_all(
+        &self,
+        slug: &str,
+        version: Option<String>,
+    ) -> Result<Vec<serde_json::Value>> {
         let record = self
             .store
             .get_environment(slug)?
             .ok_or_else(|| anyhow!("unknown environment {slug}"))?;
-        let component = record
-            .document
-            .component(name)
-            .ok_or_else(|| anyhow!("environment {slug} has no component {name}"))?;
-        if !component.enabled {
-            bail!("component {name} is disabled in {slug}");
-        }
         let policy = self
             .store
             .get_backup_policy(slug)?
@@ -1270,6 +1576,68 @@ impl Supervisor {
         if policy.policy.before_deploy {
             self.backup_environment(slug).await?;
         }
+        let names: Vec<String> = record
+            .document
+            .components
+            .iter()
+            .filter(|(_, component)| component.enabled)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut results = Vec::new();
+        for name in names {
+            match self
+                .update_component_with_options(slug, &name, version.clone(), true, false)
+                .await
+            {
+                Ok(runtime) => results.push(serde_json::json!({
+                    "component": name,
+                    "ok": true,
+                    "version": runtime.version,
+                    "state": runtime.state,
+                })),
+                Err(error) => results.push(serde_json::json!({
+                    "component": name,
+                    "ok": false,
+                    "error": error.to_string(),
+                })),
+            }
+        }
+        Ok(results)
+    }
+
+    async fn update_component_with_options(
+        &self,
+        slug: &str,
+        name: &str,
+        version: Option<String>,
+        skip_before_deploy_backup: bool,
+        force: bool,
+    ) -> Result<ComponentRuntime> {
+        let record = self
+            .store
+            .get_environment(slug)?
+            .ok_or_else(|| anyhow!("unknown environment {slug}"))?;
+        let component = record
+            .document
+            .component(name)
+            .ok_or_else(|| anyhow!("environment {slug} has no component {name}"))?;
+        if !component.enabled {
+            bail!("component {name} is disabled in {slug}");
+        }
+        if !skip_before_deploy_backup {
+            let policy = self
+                .store
+                .get_backup_policy(slug)?
+                .unwrap_or(BackupPolicyRecord {
+                    policy: BackupPolicy::default(),
+                    last_backup_at: None,
+                    unlocked: false,
+                });
+            if policy.policy.before_deploy {
+                self.backup_environment(slug).await?;
+            }
+        }
+        let _guard = self.try_lock_component(slug, name)?;
         let (release, source_name) = self.release_client_for(slug, name)?;
         let channel = record.document.channel_for(name);
         let channel_name = channel.as_tag().trim_start_matches("channel:");
@@ -1285,43 +1653,113 @@ impl Supervisor {
             .store
             .get_setting(&sequence_key)?
             .and_then(|value| value.parse::<u64>().ok());
+        let effective_version = version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                component
+                    .version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            });
         let (artifact, sequence) = release
-            .resolve_checked(name, channel_name, version.as_deref(), minimum_sequence)
+            .resolve_checked(name, channel_name, effective_version, minimum_sequence)
             .await?;
-        self.store
-            .set_setting(&sequence_key, &sequence.to_string())?;
 
         let component_dir = self.component_dir(slug, name);
         let releases_dir = component_dir.join("releases");
         std::fs::create_dir_all(&releases_dir)?;
-        let label = format!(
-            "{}-{}",
-            sanitize_label(&artifact.version),
-            &artifact.sha256[..artifact.sha256.len().min(8)]
-        );
-        let target = releases_dir.join(&label);
-        if target.exists() {
-            std::fs::remove_dir_all(&target)?;
-        }
-        std::fs::create_dir_all(&target)?;
+        let sha_prefix = &artifact.sha256[..artifact.sha256.len().min(8)];
+        let label = format!("{}-{}", sanitize_label(&artifact.version), sha_prefix);
 
-        let download = component_dir.join(format!(".download-{}", &artifact.sha256[..8]));
-        release.download(&artifact, &download).await?;
-        let extracted = crate::archive::extract_artifact_tar_gz(&download, &target);
-        let _ = std::fs::remove_file(&download);
-        extracted?;
-        let manifest = load_manifest(&target)?;
-        ensure_component(&manifest, name)?;
-
+        // F-10: Never delete the currently active release on a same-version redeploy.
         let old = self.store.get_component(slug, name)?;
+        let current_target = self.current_target(slug, name).ok();
+        let current_matches = current_target
+            .as_deref()
+            .and_then(|path| path.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|dir_name| {
+                dir_name == label || dir_name.starts_with(&format!("{label}-"))
+            });
+        let current_healthy = old.as_ref().is_some_and(|rt| {
+            matches!(rt.state, ComponentState::Serving)
+                || (matches!(rt.state, ComponentState::Running)
+                    && rt
+                        .pid
+                        .is_some_and(|pid| self.is_expected_process(slug, name, pid)))
+        });
+        if !force && current_matches && current_healthy {
+            self.store
+                .set_setting(&sequence_key, &sequence.to_string())?;
+            self.emit(
+                Some(slug),
+                "component.up_to_date",
+                &format!("{name} is already running version {}", artifact.version),
+            );
+            return Ok(old.unwrap());
+        }
+
+        // Extract into a fresh staging dir, verify manifest/compat/tags before renaming or recording sequence.
+        let staging = releases_dir.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&staging)?;
+        let download =
+            component_dir.join(format!(".download-{}-{}", sha_prefix, uuid::Uuid::new_v4()));
+        let download_result = release.download(&artifact, &download).await;
+        if let Err(error) = download_result {
+            let _ = std::fs::remove_file(&download);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        let extracted = crate::archive::extract_artifact_tar_gz(&download, &staging);
+        let _ = std::fs::remove_file(&download);
+        if let Err(error) = extracted {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        let manifest = match load_manifest(&staging) {
+            Ok(m) => m,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        };
+        if let Err(error) = ensure_component(&manifest, name)
+            .and_then(|_| self.check_forward_compat(slug, name, &manifest))
+            .and_then(|_| check_required_tags(&record.document.require_tags, &manifest))
+            .and_then(|_| validate_runtime_manifest(&staging, &manifest))
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+
+        // Persist accepted index sequence only after artifact + manifest validation succeeds (F-49).
+        self.store
+            .set_setting(&sequence_key, &sequence.to_string())?;
+
+        // Choose a non-colliding release target dir; never delete a live/previous dir.
+        let mut target = releases_dir.join(&label);
+        if target.exists() {
+            target = releases_dir.join(format!(
+                "{label}-{}",
+                &uuid::Uuid::new_v4().to_string()[..8]
+            ));
+        }
+        std::fs::rename(&staging, &target)?;
+
         let old_pid = old.as_ref().and_then(|runtime| runtime.pid);
+        let old_expected = old_pid.is_some_and(|pid| self.is_expected_process(slug, name, pid));
         let previous = self.prepare_previous(slug, name)?;
 
         match &manifest.artifact.runtime {
             RuntimeSpec::Static { .. } => {
                 if let Some(previous) = &previous {
-                    self.store
-                        .set_previous(slug, name, &previous.to_string_lossy())?;
+                    if previous != &target {
+                        self.store
+                            .set_previous(slug, name, &previous.to_string_lossy())?;
+                    }
                 }
                 self.switch_current(slug, name, &target)?;
                 let artifact_dir = self.artifact_dir(slug, name);
@@ -1331,8 +1769,10 @@ impl Supervisor {
             RuntimeSpec::Process { .. } => {
                 let spawned = self.spawn_process(&record, name, &target).await?;
                 if let Some(previous) = &previous {
-                    self.store
-                        .set_previous(slug, name, &previous.to_string_lossy())?;
+                    if previous != &target {
+                        self.store
+                            .set_previous(slug, name, &previous.to_string_lossy())?;
+                    }
                 }
                 if let Err(error) = self.switch_current(slug, name, &target) {
                     let _ = terminate_process(spawned.pid, 5).await;
@@ -1352,9 +1792,10 @@ impl Supervisor {
                     started_at: Some(now()),
                 };
                 self.store.upsert_component(&runtime)?;
+                self.record_proc_identity(slug, name, spawned.pid);
                 self.record_compat(slug, name, &manifest)?;
                 if let Some(pid) = old_pid {
-                    if pid != spawned.pid {
+                    if old_expected && pid != spawned.pid {
                         tokio::time::sleep(Duration::from_secs(self.drain_seconds)).await;
                         let _ = terminate_process(pid, 30).await;
                     }
@@ -1362,6 +1803,10 @@ impl Supervisor {
             }
         }
 
+        let key = format!("{slug}:{name}");
+        self.restart_counts.lock().await.remove(&key);
+        self.restart_after.lock().await.remove(&key);
+        self.gave_up.lock().await.remove(&key);
         self.emit(
             Some(slug),
             "component.updated",
@@ -1370,6 +1815,29 @@ impl Supervisor {
         self.store
             .get_component(slug, name)?
             .ok_or_else(|| anyhow!("component {name} missing after update"))
+    }
+
+    fn check_forward_compat(
+        &self,
+        slug: &str,
+        name: &str,
+        candidate: &ArtifactManifest,
+    ) -> Result<()> {
+        let Some(current) = self.store.get_compat(slug, name)? else {
+            return Ok(());
+        };
+        let Some(compat) = &candidate.artifact.compatibility else {
+            return Ok(());
+        };
+        if current.schema_version > compat.max_schema_version() {
+            bail!(
+                "update_blocked: current database schema {} exceeds candidate release {} maximum supported schema {}",
+                current.schema_version,
+                candidate.release.version,
+                compat.max_schema_version()
+            );
+        }
+        Ok(())
     }
 
     pub fn set_maintenance(&self, slug: &str, windows: &[MaintenanceWindow]) -> Result<()> {
@@ -1667,6 +2135,49 @@ impl Supervisor {
         }
     }
 
+    fn backup_backoff_active(&self, key: &str, now: chrono::DateTime<Utc>) -> bool {
+        let Ok(Some(raw)) = self.store.get_setting(key) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        parsed
+            .get("nextAttemptAt")
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|next| next.with_timezone(&Utc) > now)
+    }
+
+    fn record_backup_failure(&self, key: &str, now: chrono::DateTime<Utc>, interval_hours: u64) {
+        let prev_failures = self
+            .store
+            .get_setting(key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("failures").and_then(|f| f.as_u64()))
+            .unwrap_or(0);
+        let failures = prev_failures.saturating_add(1);
+        // Backoff: 15m, 30m, 1h, 2h, 4h, capped at min(interval_hours, 6h)
+        let cap_minutes = (interval_hours.max(1).min(6)) * 60;
+        let minutes = 15u64
+            .saturating_mul(1u64 << (failures.saturating_sub(1).min(5)))
+            .min(cap_minutes);
+        let next = (now + chrono::Duration::minutes(minutes as i64))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let payload = serde_json::json!({
+            "failures": failures,
+            "lastAttemptAt": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            "nextAttemptAt": next,
+        });
+        let _ = self.store.set_setting(key, &payload.to_string());
+    }
+
+    fn clear_backup_failure(&self, key: &str) {
+        let _ = self.store.delete_setting(key);
+    }
+
     pub async fn run_due_backups(&self, now: chrono::DateTime<Utc>) -> Result<usize> {
         let mut count = 0;
         for record in self.store.list_environments()? {
@@ -1674,6 +2185,10 @@ impl Supervisor {
                 continue;
             };
             if !stored.policy.enabled {
+                continue;
+            }
+            let backoff_key = format!("backup.attempt.{}", record.slug);
+            if self.backup_backoff_active(&backoff_key, now) {
                 continue;
             }
             let due = match stored.last_backup_at.as_deref() {
@@ -1687,8 +2202,21 @@ impl Supervisor {
                     .unwrap_or(true),
             };
             if due {
-                self.backup_environment(&record.slug).await?;
-                count += 1;
+                match self.backup_environment(&record.slug).await {
+                    Ok(_) => {
+                        self.clear_backup_failure(&backoff_key);
+                        count += 1;
+                    }
+                    Err(error) => {
+                        warn!(slug = %record.slug, %error, "scheduled environment backup failed");
+                        self.record_backup_failure(&backoff_key, now, stored.policy.interval_hours);
+                        self.emit(
+                            Some(&record.slug),
+                            "backup.failed",
+                            &format!("scheduled backup failed: {error}"),
+                        );
+                    }
+                }
             }
         }
         Ok(count)
@@ -1726,6 +2254,10 @@ impl Supervisor {
                     .and_then(|value| value.as_u64())
                     .unwrap_or(24)
                     .max(1);
+                let backoff_key = format!("backup.attempt.{}.app.{}", environment.slug, app.name);
+                if self.backup_backoff_active(&backoff_key, now) {
+                    continue;
+                }
                 let key = format!("app.backup.last.{}.{}", environment.slug, app.name);
                 let due = match self.store.get_setting(&key)? {
                     None => true,
@@ -1749,6 +2281,7 @@ impl Supervisor {
                 }
                 match self.backup_app(&environment.slug, &app.name, None).await {
                     Ok(_) => {
+                        self.clear_backup_failure(&backoff_key);
                         self.store
                             .set_setting(&key, &now.to_rfc3339_opts(SecondsFormat::Millis, true))?;
                         let retention = backup
@@ -1759,7 +2292,15 @@ impl Supervisor {
                         self.prune_app_backups(&environment.slug, &app.name, retention);
                         count += 1;
                     }
-                    Err(error) => warn!(app = %app.name, %error, "scheduled app backup failed"),
+                    Err(error) => {
+                        warn!(slug = %environment.slug, app = %app.name, %error, "scheduled app backup failed");
+                        self.record_backup_failure(&backoff_key, now, interval);
+                        self.emit(
+                            Some(&environment.slug),
+                            "backup.failed",
+                            &format!("scheduled backup for {} failed: {error}", app.name),
+                        );
+                    }
                 }
             }
         }
@@ -1815,7 +2356,8 @@ impl Supervisor {
                 continue;
             }
             let file_name = entry.file_name();
-            if file_name.to_string_lossy().ends_with(".sha256") {
+            let lossy = file_name.to_string_lossy();
+            if lossy.starts_with('.') || lossy.ends_with(".sha256") {
                 continue;
             }
             let metadata = entry.metadata()?;
@@ -1858,10 +2400,40 @@ impl Supervisor {
             bail!("this database backup is encrypted; enter its password");
         }
         let database = crate::db_apps::database(&app)?;
-        let stopped = self.stop_running_components(slug).await?;
+        let used_by: Option<Vec<String>> = app
+            .settings
+            .get("usedBy")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            });
+        let needs_stop = crate::backup::requires_component_stop_for_backup(&database.url);
+        let _locks = if needs_stop {
+            Some(self.try_lock_environment(slug)?)
+        } else {
+            None
+        };
+        let _app_lock = if !needs_stop {
+            Some(self.try_lock_component(slug, &format!("db:{app_name}"))?)
+        } else {
+            None
+        };
+        let stopped = if needs_stop {
+            self.stop_running_components_filtered(slug, used_by.as_deref())
+                .await?
+        } else {
+            Vec::new()
+        };
         let directory = self.app_backups_dir(slug, app_name);
         std::fs::create_dir_all(&directory)?;
-        let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let stamp = format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%dT%H%M%S%3fZ"),
+            &uuid::Uuid::new_v4().to_string()[..6]
+        );
         let base_name = crate::backup::backup_file_name(&database.url, app_name, &stamp);
         let name = if encrypt {
             format!("{base_name}.enc")
@@ -1871,12 +2443,13 @@ impl Supervisor {
         let destination = directory.join(&name);
         let temporary = directory.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
         let db_password = self.app_password(&app);
-        let result = crate::backup::backup(
-            &database,
-            db_password.as_deref(),
-            &temporary,
-            &self.artifacts_dir,
-        );
+        let result = crate::backup::backup_async(
+            database,
+            db_password,
+            temporary.clone(),
+            self.artifacts_dir.clone(),
+        )
+        .await;
 
         for name in stopped {
             if self
@@ -1978,14 +2551,28 @@ impl Supervisor {
             (source.clone(), None)
         };
         let database = crate::db_apps::database(&app)?;
-        let stopped = self.stop_running_components(slug).await?;
+        let used_by: Option<Vec<String>> = app
+            .settings
+            .get("usedBy")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            });
+        let _locks = self.try_lock_environment(slug)?;
+        let stopped = self
+            .stop_running_components_filtered(slug, used_by.as_deref())
+            .await?;
         let db_password = self.app_password(&app);
-        let result = crate::backup::restore(
-            &database,
-            db_password.as_deref(),
-            &restore_source,
-            &self.artifacts_dir,
-        );
+        let result = crate::backup::restore_async(
+            database,
+            db_password,
+            restore_source,
+            self.artifacts_dir.clone(),
+        )
+        .await;
         for name in stopped {
             if self
                 .store
@@ -2026,13 +2613,29 @@ impl Supervisor {
         if policy.encrypt {
             self.backup_key(slug)?;
         }
-        let stopped = self.stop_running_components(slug).await?;
-        let base_dir = stopped
-            .first()
-            .map(|name| self.artifact_dir(slug, name))
-            .unwrap_or_else(|| self.artifacts_dir.clone());
+        let needs_stop =
+            crate::backup::requires_component_stop_for_backup(&record.document.database.url);
+        let _locks = if needs_stop {
+            Some(self.try_lock_environment(slug)?)
+        } else {
+            None
+        };
+        let _backup_lock = if !needs_stop {
+            Some(self.try_lock_component(slug, "db:__env__")?)
+        } else {
+            None
+        };
+        let stopped = if needs_stop {
+            self.stop_running_components(slug).await?
+        } else {
+            Vec::new()
+        };
 
-        let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let stamp = format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%dT%H%M%S%3fZ"),
+            &uuid::Uuid::new_v4().to_string()[..6]
+        );
         let base_name =
             crate::backup::backup_file_name(&record.document.database.url, slug, &stamp);
         let name = if policy.encrypt {
@@ -2045,12 +2648,13 @@ impl Supervisor {
         let destination = directory.join(&name);
         let temporary = directory.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
         let db_password = self.database_password(&record);
-        let result = crate::backup::backup(
-            &record.document.database,
-            db_password.as_deref(),
-            &temporary,
-            &base_dir,
-        );
+        let result = crate::backup::backup_async(
+            record.document.database.clone(),
+            db_password,
+            temporary.clone(),
+            self.artifacts_dir.clone(),
+        )
+        .await;
 
         for stopped_name in stopped {
             if record
@@ -2124,7 +2728,8 @@ impl Supervisor {
                 continue;
             }
             let file_name = entry.file_name();
-            if file_name.to_string_lossy().ends_with(".sha256") {
+            let lossy = file_name.to_string_lossy();
+            if lossy.starts_with('.') || lossy.ends_with(".sha256") {
                 continue;
             }
             let metadata = entry.metadata()?;
@@ -2190,19 +2795,17 @@ impl Supervisor {
             (source.clone(), None)
         };
 
+        let _locks = self.try_lock_environment(slug)?;
         let stopped = self.stop_running_components(slug).await?;
-        let base_dir = stopped
-            .first()
-            .map(|name| self.artifact_dir(slug, name))
-            .unwrap_or_else(|| self.artifacts_dir.clone());
 
         let db_password = self.database_password(&record);
-        let result = crate::backup::restore(
-            &record.document.database,
-            db_password.as_deref(),
-            &restore_source,
-            &base_dir,
-        );
+        let result = crate::backup::restore_async(
+            record.document.database.clone(),
+            db_password,
+            restore_source,
+            self.artifacts_dir.clone(),
+        )
+        .await;
 
         for stopped_name in stopped {
             if record
@@ -2230,6 +2833,7 @@ impl Supervisor {
     }
 
     pub async fn remove_component(&self, slug: &str, name: &str) -> Result<()> {
+        let _guard = self.try_lock_component(slug, name)?;
         if self.store.get_component(slug, name)?.is_some() {
             self.stop_component(slug, name).await?;
         }
@@ -2249,9 +2853,25 @@ impl Supervisor {
     }
 
     async fn stop_running_components(&self, slug: &str) -> Result<Vec<String>> {
+        self.stop_running_components_filtered(slug, None).await
+    }
+
+    async fn stop_running_components_filtered(
+        &self,
+        slug: &str,
+        only: Option<&[String]>,
+    ) -> Result<Vec<String>> {
         let mut stopped = Vec::new();
         for runtime in self.store.list_components(slug)? {
-            if runtime.pid.map(process_alive).unwrap_or(false) {
+            if let Some(allowed) = only {
+                if !allowed.is_empty() && !allowed.iter().any(|name| name == &runtime.component) {
+                    continue;
+                }
+            }
+            if runtime
+                .pid
+                .is_some_and(|pid| self.is_expected_process(slug, &runtime.component, pid))
+            {
                 self.stop_component(slug, &runtime.component).await?;
                 stopped.push(runtime.component);
             }
@@ -2281,6 +2901,7 @@ impl Supervisor {
     }
 
     pub async fn rollback_component(&self, slug: &str, name: &str) -> Result<ComponentRuntime> {
+        let _guard = self.try_lock_component(slug, name)?;
         let record = self
             .store
             .get_environment(slug)?
@@ -2300,32 +2921,64 @@ impl Supervisor {
         }
         let current = self.current_target(slug, name).ok();
         let old = self.store.get_component(slug, name)?;
+        let old_pid = old.as_ref().and_then(|runtime| runtime.pid);
+        let old_expected = old_pid.is_some_and(|pid| self.is_expected_process(slug, name, pid));
 
         match &manifest.artifact.runtime {
             RuntimeSpec::Static { .. } => {
                 if let Some(current) = &current {
-                    self.store
-                        .set_previous(slug, name, &current.to_string_lossy())?;
+                    if current != &previous {
+                        self.store
+                            .set_previous(slug, name, &current.to_string_lossy())?;
+                    }
                 }
                 self.switch_current(slug, name, &previous)?;
                 let artifact_dir = self.artifact_dir(slug, name);
                 self.store_static_runtime(&record, name, &artifact_dir, &manifest)?;
             }
             RuntimeSpec::Process { .. } => {
-                if let Some(runtime) = &old {
-                    if let Some(pid) = runtime.pid {
+                // F-17: Blue/green rollback — start and health-check previous release BEFORE
+                // switching pointers or stopping the currently running process.
+                let spawned = self.spawn_process(&record, name, &previous).await?;
+                if let Err(error) = self.switch_current(slug, name, &previous) {
+                    let _ = terminate_process(spawned.pid, 5).await;
+                    return Err(error);
+                }
+                if let Some(current) = &current {
+                    if current != &previous {
+                        self.store
+                            .set_previous(slug, name, &current.to_string_lossy())?;
+                    }
+                }
+                let artifact_dir = self.artifact_dir(slug, name);
+                let runtime = ComponentRuntime {
+                    slug: slug.to_string(),
+                    component: name.to_string(),
+                    enabled: true,
+                    version: Some(spawned.version.clone()),
+                    artifact_dir: Some(artifact_dir.to_string_lossy().into_owned()),
+                    port: Some(spawned.port),
+                    pid: Some(spawned.pid),
+                    state: ComponentState::Running,
+                    health: Some("UP".into()),
+                    started_at: Some(now()),
+                };
+                self.store.upsert_component(&runtime)?;
+                self.record_proc_identity(slug, name, spawned.pid);
+                self.record_compat(slug, name, &manifest)?;
+                if let Some(pid) = old_pid {
+                    if old_expected && pid != spawned.pid {
+                        tokio::time::sleep(Duration::from_secs(self.drain_seconds)).await;
                         let _ = terminate_process(pid, 20).await;
                     }
                 }
-                if let Some(current) = &current {
-                    self.store
-                        .set_previous(slug, name, &current.to_string_lossy())?;
-                }
-                self.switch_current(slug, name, &previous)?;
-                self.start_component(&record, name).await?;
             }
         }
 
+        let key = format!("{slug}:{name}");
+        self.restart_counts.lock().await.remove(&key);
+        self.restart_after.lock().await.remove(&key);
+        self.gave_up.lock().await.remove(&key);
         self.emit(
             Some(slug),
             "component.rolled_back",
@@ -2341,12 +2994,16 @@ impl Supervisor {
             return Ok(());
         };
         if let Some(pid) = runtime.pid {
-            terminate_process(pid, 20).await?;
-            self.emit(
-                Some(slug),
-                "component.stopped",
-                &format!("{name} pid {pid} stopped"),
-            );
+            if self.is_expected_process(slug, name, pid) {
+                terminate_process(pid, 20).await?;
+                self.emit(
+                    Some(slug),
+                    "component.stopped",
+                    &format!("{name} pid {pid} stopped"),
+                );
+            } else {
+                warn!(slug, component = %name, pid, "skipping termination of stale or reused pid");
+            }
         }
         let stopped = ComponentRuntime {
             pid: None,
@@ -2356,22 +3013,45 @@ impl Supervisor {
             ..runtime
         };
         self.store.upsert_component(&stopped)?;
+        self.clear_proc_identity(slug, name);
         Ok(())
     }
 
-    async fn wait_health(&self, port: u16, path: &str) -> Result<()> {
+    async fn wait_health(
+        &self,
+        slug: &str,
+        component: &str,
+        port: u16,
+        path: &str,
+        child: &mut tokio::process::Child,
+        timeout_seconds: u64,
+    ) -> Result<()> {
         let path = if path.starts_with('/') {
             path.to_string()
         } else {
             format!("/{path}")
         };
         let url = format!("http://127.0.0.1:{port}{path}");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds.max(1));
         loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = self.tail_logs(slug, component, 20).unwrap_or_default();
+                bail!("process exited early with {status}; recent logs:\n{tail}");
+            }
             if tokio::time::Instant::now() > deadline {
                 bail!("health check timed out for {url}");
             }
-            match self.client.get(&url).send().await {
+            let probe = tokio::select! {
+                status = child.wait() => {
+                    let tail = self.tail_logs(slug, component, 20).unwrap_or_default();
+                    match status {
+                        Ok(status) => bail!("process exited early with {status}; recent logs:\n{tail}"),
+                        Err(error) => bail!("failed waiting on process: {error}"),
+                    }
+                }
+                result = self.client.get(&url).send() => result,
+            };
+            match probe {
                 Ok(response)
                     if response.status().is_success() || response.status().is_redirection() =>
                 {
@@ -2379,12 +3059,20 @@ impl Supervisor {
                 }
                 Ok(response) => {
                     tracing::debug!(status = %response.status(), %url, "health probe not ready");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err(error) => {
                     tracing::debug!(%error, %url, "health probe failed");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
+            }
+            tokio::select! {
+                status = child.wait() => {
+                    let tail = self.tail_logs(slug, component, 20).unwrap_or_default();
+                    match status {
+                        Ok(status) => bail!("process exited early with {status}; recent logs:\n{tail}"),
+                        Err(error) => bail!("failed waiting on process: {error}"),
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
     }
@@ -2427,14 +3115,134 @@ impl Supervisor {
     }
 
     pub fn tail_logs(&self, slug: &str, component: &str, lines: usize) -> Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
         let path = self.log_path(slug, component);
         if !path.exists() {
             return Ok(String::new());
         }
-        let content = std::fs::read_to_string(path)?;
+        let mut file = std::fs::File::open(&path)?;
+        let len = file.metadata()?.len();
+        if len == 0 || lines == 0 {
+            return Ok(String::new());
+        }
+        // F-24: Read backwards in 64 KiB blocks (capped at 2 MiB) and decode lossily.
+        const CHUNK: u64 = 64 * 1024;
+        const MAX_READ: u64 = 2 * 1024 * 1024;
+        let mut pos = len;
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut total_read = 0u64;
+        let mut newline_count = 0usize;
+        while pos > 0 && total_read < MAX_READ {
+            let step = pos.min(CHUNK).min(MAX_READ - total_read);
+            pos -= step;
+            file.seek(SeekFrom::Start(pos))?;
+            let mut buf = vec![0u8; step as usize];
+            file.read_exact(&mut buf)?;
+            newline_count += buf.iter().filter(|b| **b == b'\n').count();
+            chunks.push(buf);
+            total_read += step;
+            if newline_count > lines + 1 {
+                break;
+            }
+        }
+        chunks.reverse();
+        let mut combined = Vec::with_capacity(total_read as usize);
+        for chunk in chunks {
+            combined.extend_from_slice(&chunk);
+        }
+        let content = String::from_utf8_lossy(&combined);
         let collected: Vec<&str> = content.lines().collect();
         let start = collected.len().saturating_sub(lines);
         Ok(collected[start..].join("\n"))
+    }
+
+    /// F-37: Resolve and cache `(static_root, spa)` keyed by canonical artifact directory.
+    pub fn static_runtime_cached(&self, artifact_dir: &Path) -> Result<(PathBuf, bool)> {
+        let canonical = artifact_dir
+            .canonicalize()
+            .unwrap_or_else(|_| artifact_dir.to_path_buf());
+        if let Some(entry) = self.static_manifest_cache.read().unwrap().get(&canonical) {
+            return Ok(entry.clone());
+        }
+        let manifest = load_manifest(&canonical)?;
+        validate_runtime_manifest(&canonical, &manifest)?;
+        let result = match manifest.artifact.runtime {
+            RuntimeSpec::Static { root, spa } => (canonical.join(root), spa),
+            RuntimeSpec::Process { .. } => bail!("component is not static"),
+        };
+        let mut cache = self.static_manifest_cache.write().unwrap();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(canonical, result.clone());
+        Ok(result)
+    }
+
+    /// F-18: Clean up on-disk artifacts and logs for a deleted environment;
+    /// keep backups unless `purge_backups` is explicitly true.
+    pub fn cleanup_environment_files(&self, slug: &str, purge_backups: bool) {
+        let env_artifacts = self.artifacts_dir.join(slug);
+        if env_artifacts.exists() {
+            let _ = std::fs::remove_dir_all(&env_artifacts);
+        }
+        let prefix = format!("{slug}-");
+        if let Ok(entries) = std::fs::read_dir(&self.logs_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        if purge_backups {
+            let backups = self.backups_dir(slug);
+            if backups.exists() {
+                let _ = std::fs::remove_dir_all(&backups);
+            }
+        }
+        // Invalidate any cached static manifests under the removed slug.
+        self.static_manifest_cache
+            .write()
+            .unwrap()
+            .retain(|path, _| !path.starts_with(&env_artifacts));
+    }
+
+    /// F-19: Reconcile runtimes after `PUT /environments/{slug}`: stop/remove dropped
+    /// components, stop disabled ones, and return running components needing restart.
+    pub async fn reconcile_environment_update(
+        &self,
+        slug: &str,
+        old_doc: &crate::domain::EnvironmentDocument,
+        new_doc: &crate::domain::EnvironmentDocument,
+    ) -> Result<Vec<String>> {
+        let mut restart_required = Vec::new();
+        let db_changed = old_doc.database.url != new_doc.database.url
+            || old_doc.database.username != new_doc.database.username
+            || old_doc.database.password_ref != new_doc.database.password_ref;
+
+        for (name, old_comp) in &old_doc.components {
+            match new_doc.components.get(name) {
+                None => {
+                    let _guard = self.try_lock_component(slug, name)?;
+                    let _ = self.stop_component(slug, name).await;
+                    let _ = self.store.delete_component(slug, name);
+                }
+                Some(new_comp) => {
+                    if old_comp.enabled && !new_comp.enabled {
+                        let _guard = self.try_lock_component(slug, name)?;
+                        let _ = self.stop_component(slug, name).await;
+                    } else if new_comp.enabled && (old_comp.config != new_comp.config || db_changed)
+                    {
+                        if let Ok(Some(rt)) = self.store.get_component(slug, name) {
+                            if rt.pid.is_some() {
+                                restart_required.push(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(restart_required)
     }
 
     pub fn runtime_for(&self, slug: &str, component: &str) -> Result<Option<ComponentRuntime>> {
@@ -2458,6 +3266,41 @@ fn ensure_component(manifest: &ArtifactManifest, name: &str) -> Result<()> {
             "manifest component {} does not match environment component {name}",
             manifest.artifact.component.as_str()
         );
+    }
+    Ok(())
+}
+
+fn check_required_tags(required: &[String], manifest: &ArtifactManifest) -> Result<()> {
+    for tag in required {
+        if !manifest.artifact.tags.iter().any(|present| present == tag) {
+            bail!(
+                "update_blocked: artifact {} {} is missing required tag {tag}",
+                manifest.artifact.component,
+                manifest.release.version
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_runtime_manifest(artifact_dir: &Path, manifest: &ArtifactManifest) -> Result<()> {
+    if let RuntimeSpec::Static { root, .. } = &manifest.artifact.runtime {
+        let root_path = Path::new(root);
+        if root_path.is_absolute()
+            || root_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("invalid static root {root}: must stay inside the artifact directory");
+        }
+        let canonical_dir = artifact_dir.canonicalize()?;
+        let resolved = artifact_dir.join(root_path);
+        if resolved.exists() {
+            let canonical_root = resolved.canonicalize()?;
+            if !canonical_root.starts_with(&canonical_dir) {
+                bail!("invalid static root {root}: escapes artifact directory");
+            }
+        }
     }
     Ok(())
 }
@@ -2520,6 +3363,26 @@ fn expand_arguments(args: &[String], port: u16, slug: &str, component: &str) -> 
         .collect()
 }
 
+fn rotate_log_if_needed(path: &Path) {
+    const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
+    const KEEP_ROTATIONS: usize = 5;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < MAX_LOG_BYTES {
+        return;
+    }
+    for index in (1..KEEP_ROTATIONS).rev() {
+        let from = PathBuf::from(format!("{}.{index}", path.display()));
+        let to = PathBuf::from(format!("{}.{}", path.display(), index + 1));
+        if from.exists() {
+            let _ = std::fs::rename(&from, &to);
+        }
+    }
+    let first = PathBuf::from(format!("{}.1", path.display()));
+    let _ = std::fs::rename(path, &first);
+}
+
 fn component_environment(
     record: &EnvironmentRecord,
     name: &str,
@@ -2530,6 +3393,42 @@ fn component_environment(
     secrets: &SecretBox,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+
+    // F-30: Apply component config first (no double NEOSCO_ prefix, never overriding reserved vars).
+    if let Some(component) = record.document.component(name) {
+        for (key, value) in &component.config {
+            let env_key = crate::domain::normalize_component_env_key(key);
+            if crate::domain::RESERVED_ENV_KEYS.contains(&env_key.as_str()) {
+                continue;
+            }
+            let value = match value {
+                serde_json::Value::String(value) => value.clone(),
+                serde_json::Value::Null => continue,
+                other => other.to_string(),
+            };
+            env.insert(env_key, value);
+        }
+    }
+
+    // F-30: Optional verbatim rawEnv on app settings for standard runtime vars (e.g. JAVA_TOOL_OPTIONS).
+    if let Ok(Some(app)) = store.get_app(&record.slug, name) {
+        if let Some(raw_env) = app.settings.get("rawEnv").and_then(|v| v.as_object()) {
+            for (key, value) in raw_env {
+                let upper = key.to_ascii_uppercase();
+                if crate::domain::RESERVED_ENV_KEYS.contains(&upper.as_str()) {
+                    continue;
+                }
+                let value = match value {
+                    serde_json::Value::String(value) => value.clone(),
+                    serde_json::Value::Null => continue,
+                    other => other.to_string(),
+                };
+                env.insert(key.clone(), value);
+            }
+        }
+    }
+
+    // Reserved launcher-managed variables are always authoritative.
     env.insert("NEOSCO_PORT".into(), port.to_string());
     env.insert("NEOSCO_COMPONENT".into(), name.to_string());
     env.insert("NEOSCO_ENV_SLUG".into(), record.slug.clone());
@@ -2567,15 +3466,6 @@ fn component_environment(
     }
 
     if let Some(component) = record.document.component(name) {
-        for (key, value) in &component.config {
-            let env_key = format!("NEOSCO_{}", key.to_uppercase().replace('.', "_"));
-            let value = match value {
-                serde_json::Value::String(value) => value.clone(),
-                serde_json::Value::Null => continue,
-                other => other.to_string(),
-            };
-            env.insert(env_key, value);
-        }
         if let Some(channel) = component.channel {
             env.insert("NEOSCO_COMPONENT_CHANNEL".into(), channel.as_tag().into());
         }
@@ -2606,8 +3496,69 @@ fn port_open(port: u16) -> bool {
     TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
 }
 
+fn current_boot_id() -> Option<String> {
+    static BOOT_ID: OnceLock<Option<String>> = OnceLock::new();
+    BOOT_ID
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("sysctl")
+                    .args(["-n", "kern.boottime"])
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    .filter(|value| !value.is_empty())
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                None
+            }
+        })
+        .clone()
+}
+
+fn process_start_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = stat.rfind(')')?;
+        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        let state = *fields.first()?;
+        if state == "Z" || state == "X" {
+            return None;
+        }
+        // Field 22 (1-based) in /proc/<pid>/stat is index 19 after comm's closing ')'.
+        fields.get(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(close) = stat.rfind(')') {
+                if let Some(state) = stat[close + 1..].split_whitespace().next() {
+                    if state == "Z" || state == "X" {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 

@@ -43,7 +43,7 @@ fn environment(slug: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn environment_port_blocks_are_allocated_checked_and_released() {
     let directory = tempfile::tempdir().unwrap();
-    let start = (44000u16..=44900)
+    let start = (24000u16..=24900)
         .step_by(8)
         .find(|base| (0..24).all(|offset| neosco_launcher::ports::port_available(base + offset)))
         .expect("a free three-block range");

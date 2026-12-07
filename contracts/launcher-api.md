@@ -1,7 +1,8 @@
-# Launcher control API (draft)
+# Launcher control API
 
-Status: draft for Phase 0 review. Authentication and enrollment are not defined
-here; they depend on gate C.
+Status: implemented. Admin API requests use the configured bearer admin token
+or a password session cookie. Public status is the only unauthenticated status
+surface.
 
 Base path:
 
@@ -15,20 +16,19 @@ All request and response bodies are JSON unless stated otherwise.
 
 ```json
 {
-  "code": "environment_not_entitled",
-  "message": "Account is not entitled to channel:preview",
+  "code": "bad_request",
+  "message": "invalid environment document",
   "details": {}
 }
 ```
 
 | Status | Meaning |
 |---|---|
-| 400 | malformed request |
+| 400 | malformed request, schema validation, or bad configuration |
 | 401 | no valid launcher session |
-| 403 | operation not allowed for this account |
+| 403 | operation not allowed |
 | 404 | unknown environment, component, or operation |
-| 409 | state conflict, deleting a running environment, or `rollback_blocked` |
-| 422 | schema or configuration validation failed |
+| 409 | state conflict, `busy` (concurrent operation), `update_blocked`, or `rollback_blocked` |
 | 500 | internal failure |
 
 ## Environments
@@ -39,14 +39,14 @@ All request and response bodies are JSON unless stated otherwise.
 | `POST` | `/environments` | create an environment from the environment schema; optional `portBase` selects a block |
 | `GET` | `/environments/{slug}` | read one environment |
 | `PUT` | `/environments/{slug}` | replace one environment |
-| `DELETE` | `/environments/{slug}` | delete a stopped environment |
+| `DELETE` | `/environments/{slug}` | stop and delete environment, DB state, artifacts, and logs (retains backups unless `?purgeBackups=true`) |
 | `POST` | `/environments/{slug}/start` | set desired state `RUNNING` |
 | `POST` | `/environments/{slug}/stop` | set desired state `STOPPED` |
 | `POST` | `/environments/{slug}/restart` | stop then start the environment |
 | `GET` | `/environments/{slug}/status` | current component state |
 
-`start`, `stop`, and `restart` are asynchronous and idempotent. They return `202`
-with an operation id.
+`start`, `stop`, and `restart` are idempotent and return the current
+environment view as JSON.
 
 ## Components
 
@@ -54,7 +54,9 @@ with an operation id.
 |---|---|---|
 | `POST` | `/environments/{slug}/update` | update one component or all components |
 | `POST` | `/environments/{slug}/rollback` | roll back one component |
-| `GET` | `/environments/{slug}/components/{component}/status` | one component |
+| `POST` | `/environments/{slug}/apps/{name}/start` | start a single component |
+| `POST` | `/environments/{slug}/apps/{name}/stop` | stop a single component (persists per-component stopped state) |
+| `POST` | `/environments/{slug}/apps/{name}/restart` | restart a single component |
 | `GET` | `/environments/{slug}/components/{component}/logs?lines=200` | recent logs |
 | `GET` | `/environments/{slug}/components/{component}/config` | effective configuration |
 | `PUT` | `/environments/{slug}/components/{component}/config` | replace configuration values |
@@ -69,10 +71,11 @@ Update body:
 ```
 
 - `component` is any enabled component name, or `all`.
-- `version` is optional; without it the launcher resolves the newest artifact in
-  the environment's channel that the account may use.
-- An update that is not entitled, or that fails compatibility checks, is rejected
-  before anything is downloaded.
+- `version` is optional; precedence is request `version`, then the app's pinned
+  `version`, then the first matching artifact in the channel index (publication
+  order, preferring exact OS/architecture matches).
+- An update that fails forward schema compatibility or `requireTags` checks is
+  rejected with `409 update_blocked` before anything is started or switched.
 
 Rollback body:
 
@@ -164,7 +167,6 @@ These endpoints require no authentication:
 |---|---|---|
 | `GET` | `/neosco-launcher/status` | minimal HTML status page |
 | `GET` | `/neosco-launcher/api/v1/public/status` | minimal JSON status |
-| `GET` | `/neosco-launcher/api/v1/activity` | permanent SQLite audit history (`limit`, `before`, `category`, `severity`) |
 
 ```json
 {
@@ -297,10 +299,11 @@ Restore body:
 }
 ```
 
-`confirm` must be `true`; omitting it returns 400. Backup and restore stop the
-process component if it is running and restart it afterwards. H2 uses a gzip
-compressed file copy; PostgreSQL uses `pg_dump`/`pg_restore` with the environment
-credentials. The launcher never restores a database automatically.
+`confirm` must be `true`; omitting it returns 400. PostgreSQL, MySQL, SQLite
+(online snapshot), SQL Server, and Oracle backups run without stopping running
+components; H2 embedded backups and database restores stop dependent process
+components and restart them afterwards. The launcher never restores a database
+automatically.
 
 Backup policy:
 
@@ -340,16 +343,17 @@ Backups stay on the launcher host (`.backups/<slug>/`) and are compressed as
 | `POST` | `/ports/check` | check `{"base":41000}` for overlap and bindability |
 | `GET` | `/doctor` | listener, state, directories, ports, release settings |
 
-Blocks default to `NEOSCO_PORT_RANGE=41000-41999` and
-`NEOSCO_PORT_BLOCK_SIZE=8`. The block is launcher state, not part of the environment
-document. Process components use a port inside the block; static components do
-not. See [docs/operations/ports.md](../docs/operations/ports.md).
+Blocks default to `NEOSCO_PORT_RANGE=20000-20999` and
+`NEOSCO_PORT_BLOCK_SIZE=8` (outside standard OS ephemeral port ranges). Existing
+environments keep their persisted `portBase`. The block is launcher state, not
+part of the environment document. Process components use a port inside the
+block; static components do not. See [docs/operations/ports.md](../docs/operations/ports.md).
 
-## Operations
+## Activity
 
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/operations/{id}` | status of a start, stop, update, or rollback |
+`GET /neosco-launcher/api/v1/activity` requires authentication and returns the
+append-only SQLite audit history. Query parameters: `limit`, `before`,
+`category`, and `severity`.
 
 ## Status
 
@@ -400,6 +404,5 @@ GET /events
 ```
 
 Server-sent events for launcher-wide state changes: environment state, component
-health, update progress, rollback, and entitlement errors. Event payloads are small
-and reference the environment and component; full status is read from the status
-endpoints.
+health, update progress, and rollback. Event payloads are small and reference the
+environment and component; full status is read from the status endpoints.

@@ -91,10 +91,28 @@ pub async fn proxy_request(ctx: ProxyContext<'_>, request: Request<Body>) -> Res
 
     let status = response.status();
     let upstream_headers = response.headers().clone();
+    let internal_origin = format!("http://127.0.0.1:{}", ctx.port);
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream_headers.iter() {
         if should_strip(name) {
             continue;
+        }
+        if name == reqwest::header::LOCATION {
+            if let Ok(location) = value.to_str() {
+                if let Some(rest) = location.strip_prefix(&internal_origin) {
+                    let rewritten = if rest.is_empty() {
+                        ctx.public_prefix.to_string()
+                    } else if rest.starts_with('/') {
+                        format!("{}{}", ctx.public_prefix.trim_end_matches('/'), rest)
+                    } else {
+                        location.to_string()
+                    };
+                    if let Ok(header_value) = HeaderValue::from_str(&rewritten) {
+                        builder = builder.header(header::LOCATION, header_value);
+                        continue;
+                    }
+                }
+            }
         }
         if let Ok(header_name) = HeaderName::from_bytes(name.as_str().as_bytes()) {
             if let Ok(header_value) = HeaderValue::from_bytes(value.as_bytes()) {

@@ -74,8 +74,9 @@ impl EnvironmentDocument {
         if self.slug == "neosco-launcher" {
             return Err("neosco-launcher is reserved".into());
         }
-        for name in self.components.keys() {
+        for (name, component) in &self.components {
             validate_component_name(name)?;
+            validate_component_config_keys(&component.config)?;
         }
         Ok(())
     }
@@ -90,6 +91,59 @@ impl EnvironmentDocument {
             .and_then(|component| component.channel)
             .unwrap_or(self.channel)
     }
+}
+
+pub const RESERVED_ENV_KEYS: &[&str] = &[
+    "NEOSCO_PORT",
+    "NEOSCO_COMPONENT",
+    "NEOSCO_ENV_SLUG",
+    "NEOSCO_ENVIRONMENT",
+    "NEOSCO_INSTALLATION_CODE",
+    "NEOSCO_ENV_CLIENT",
+    "NEOSCO_ENV_CHANNEL",
+    "NEOSCO_PROXY_KEY",
+    "NEOSCO_PUBLIC_SCHEME",
+    "NEOSCO_DB_URL",
+    "NEOSCO_DB_USER",
+    "NEOSCO_DB_PASSWORD",
+    "NEOSCO_COMPONENT_CHANNEL",
+];
+
+pub fn normalize_component_env_key(key: &str) -> String {
+    let upper = key.to_ascii_uppercase().replace(['.', '-'], "_");
+    if upper.starts_with("NEOSCO_") {
+        upper
+    } else {
+        format!("NEOSCO_{upper}")
+    }
+}
+
+pub fn validate_component_config_keys(
+    config: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    for key in config.keys() {
+        let normalized = normalize_component_env_key(key);
+        if RESERVED_ENV_KEYS.contains(&normalized.as_str()) {
+            return Err(format!(
+                "configuration key {key} maps to reserved launcher variable {normalized}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_raw_env_keys(
+    raw_env: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    for key in raw_env.keys() {
+        let upper = key.to_ascii_uppercase();
+        if RESERVED_ENV_KEYS.contains(&upper.as_str()) {
+            return Err(format!(
+                "rawEnv key {key} cannot override reserved launcher variable {upper}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_component_name(name: &str) -> Result<(), String> {
@@ -271,6 +325,8 @@ pub enum RuntimeSpec {
         readiness_path: Option<String>,
         #[serde(default = "default_stop_timeout")]
         stop_timeout_seconds: u64,
+        #[serde(default = "default_startup_timeout")]
+        startup_timeout_seconds: u64,
     },
     Static {
         root: String,
@@ -281,6 +337,10 @@ pub enum RuntimeSpec {
 
 fn default_stop_timeout() -> u64 {
     20
+}
+
+fn default_startup_timeout() -> u64 {
+    60
 }
 
 fn default_spa() -> bool {

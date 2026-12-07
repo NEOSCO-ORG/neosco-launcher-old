@@ -6,12 +6,26 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 
 pub fn extract_tar_gz(archive_path: &Path, target: &Path) -> Result<()> {
+    extract_tar_gz_options(archive_path, target, true)
+}
+
+/// Extract a tar.gz archive without flattening a single top-level directory.
+pub fn extract_tar_gz_exact(archive_path: &Path, target: &Path) -> Result<()> {
+    extract_tar_gz_options(archive_path, target, false)
+}
+
+fn extract_tar_gz_options(archive_path: &Path, target: &Path, flatten: bool) -> Result<()> {
     let file = File::open(archive_path)
         .with_context(|| format!("open archive {}", archive_path.display()))?;
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
     for entry in archive.entries().context("read tar entries")? {
         let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            let path = entry.path()?.to_path_buf();
+            bail!("archive entry uses forbidden link type: {}", path.display());
+        }
         let path = entry.path()?.to_path_buf();
         if path.is_absolute()
             || path
@@ -22,7 +36,9 @@ pub fn extract_tar_gz(archive_path: &Path, target: &Path) -> Result<()> {
         }
         entry.unpack_in(target)?;
     }
-    flatten_single_root(target)?;
+    if flatten {
+        flatten_single_root(target)?;
+    }
     Ok(())
 }
 
@@ -139,5 +155,36 @@ mod tests {
         let target = directory.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
         assert!(extract_tar_gz(&path, &target).is_err());
+    }
+
+    #[test]
+    fn rejects_symlink_entries_and_preserves_exact_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        // Symlink archive must be rejected (F-51).
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_link(&mut header, "link", "/etc/passwd")
+            .unwrap();
+        let raw = builder.into_inner().unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&raw).unwrap();
+        let sym_path = directory.path().join("symlink.tar.gz");
+        std::fs::write(&sym_path, encoder.finish().unwrap()).unwrap();
+        let target = directory.path().join("sym-target");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(extract_tar_gz(&sym_path, &target).is_err());
+
+        // Exact extraction preserves bin/neosco-launcher (F-47).
+        let mac_path = directory.path().join("mac.tar.gz");
+        std::fs::write(&mac_path, archive(&[("bin/neosco-launcher", b"universal")])).unwrap();
+        let exact_target = directory.path().join("exact");
+        std::fs::create_dir_all(&exact_target).unwrap();
+        extract_tar_gz_exact(&mac_path, &exact_target).unwrap();
+        assert!(exact_target.join("bin/neosco-launcher").is_file());
     }
 }

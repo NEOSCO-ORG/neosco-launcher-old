@@ -86,12 +86,12 @@
             "external",
             "compose"
           ],
-          "description": "compose is provisional until gate B is decided."
+          "description": "Database management mode."
         },
         "url": {
           "type": "string",
-          "pattern": "^jdbc:postgresql://",
-          "description": "Must not contain a password. Use passwordRef."
+          "pattern": "^(jdbc:(postgresql|mysql|sqlserver|oracle|sqlite|h2):|sqlite:)",
+          "description": "Database connection URL. Must not contain a password; use passwordRef."
         },
         "username": {
           "type": "string",

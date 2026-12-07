@@ -33,5 +33,6 @@ must never be written there.
 - API: `GET /api/v1/activity?limit=100&before=<id>&category=<name>&severity=<name>`.
 - SQLite: `sqlite3 launcher.db 'select * from events order by id desc limit 100;'`.
 
-The database is included in a full launcher backup/restore. If the host is
-lost, the log is lost with it unless the SQLite file is backed up.
+The launcher does not currently implement a full launcher-state backup or
+restore. Back up `launcher.db` separately. If the host is lost, the log is lost
+with it unless the SQLite file is backed up.

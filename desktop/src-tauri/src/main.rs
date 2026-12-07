@@ -58,8 +58,6 @@ fn main() {
                 data.join("artifacts").to_string_lossy().to_string(),
                 "--logs".to_string(),
                 data.join("logs").to_string_lossy().to_string(),
-                "--proxy-key".to_string(),
-                uuid::Uuid::new_v4().to_string(),
                 "--auth".to_string(),
                 "password".to_string(),
             ];
@@ -132,11 +130,35 @@ fn main() {
             if let RunEvent::Exit = event {
                 if let Some(engine) = app.try_state::<Engine>() {
                     if let Some(child) = engine.child.lock().unwrap().take() {
-                        let _ = child.kill();
+                        graceful_stop_sidecar(child);
                     }
                 }
             }
         });
+}
+
+fn graceful_stop_sidecar(child: CommandChild) {
+    #[cfg(unix)]
+    {
+        let pid = child.pid();
+        let pid_str = pid.to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid_str])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let _ = child.kill();
 }
 
 fn wait_for_address(path: &Path) -> Result<String, String> {

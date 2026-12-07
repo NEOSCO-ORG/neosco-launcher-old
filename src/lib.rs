@@ -16,3 +16,6 @@ pub mod static_files;
 pub mod store;
 pub mod supervisor;
 pub mod ui;
+
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

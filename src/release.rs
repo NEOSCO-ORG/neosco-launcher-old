@@ -90,7 +90,8 @@ impl ReleaseClient {
             bail!("release read token is required");
         }
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(60))
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -197,7 +198,7 @@ impl ReleaseClient {
             let b_exact = (b.os == os) as u8 + (b.arch == arch) as u8;
             b_exact.cmp(&a_exact)
         });
-        candidates.into_iter().next().ok_or_else(|| {
+        let selected = candidates.into_iter().next().ok_or_else(|| {
             anyhow::anyhow!(
                 "no artifact for {component} on {channel} for {os}/{arch}{} in repository {}",
                 version
@@ -205,7 +206,21 @@ impl ReleaseClient {
                     .unwrap_or_default(),
                 self.repo
             )
-        })
+        })?;
+        // F-35: Validate 64 ASCII hex chars so downstream slicing never panics.
+        if selected.sha256.len() != 64
+            || !selected
+                .sha256
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            bail!(
+                "invalid sha256 digest in index for {} {}",
+                selected.component,
+                selected.version
+            );
+        }
+        Ok(selected)
     }
 
     pub async fn download(&self, entry: &IndexEntry, destination: &Path) -> Result<()> {
@@ -255,5 +270,60 @@ impl ReleaseClient {
             .await
             .with_context(|| format!("rename {}", destination.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(component: &str, version: &str, os: &str, arch: &str, sha256: &str) -> IndexEntry {
+        IndexEntry {
+            component: component.into(),
+            version: version.into(),
+            os: os.into(),
+            arch: arch.into(),
+            path: format!("{component}/{version}/artifact.tar.gz"),
+            sha256: sha256.into(),
+            size: 123,
+        }
+    }
+
+    #[test]
+    fn preserves_index_publication_order_for_rollbacks_and_validates_sha256() {
+        let client = ReleaseClient::new(
+            "https://artifacts.example".into(),
+            "repo".into(),
+            "tok".into(),
+        )
+        .unwrap();
+        let valid_sha = "a".repeat(64);
+        // F-11: Index-level rollback prepends older version 1.1.0 ahead of broken 1.2.0.
+        let index = ArtifactIndex {
+            schema_version: 1,
+            channel: "stable".into(),
+            sequence: 5,
+            generated_at: "2026-12-07T00:00:00Z".into(),
+            artifacts: vec![
+                entry("app", "1.1.0", "any", "any", &valid_sha),
+                entry("app", "1.2.0", "any", "any", &valid_sha),
+            ],
+        };
+        let resolved = client
+            .resolve_from_index(index, "app", "stable", None)
+            .unwrap();
+        assert_eq!(resolved.version, "1.1.0");
+
+        // F-35: Short or non-hex sha256 is rejected safely instead of panicking later.
+        let bad_index = ArtifactIndex {
+            schema_version: 1,
+            channel: "stable".into(),
+            sequence: 6,
+            generated_at: "2026-12-07T00:00:00Z".into(),
+            artifacts: vec![entry("app", "1.3.0", "any", "any", "short")],
+        };
+        assert!(client
+            .resolve_from_index(bad_index, "app", "stable", None)
+            .is_err());
     }
 }

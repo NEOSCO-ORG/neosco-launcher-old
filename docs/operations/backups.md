@@ -1,8 +1,23 @@
 # Database backups
 
 Backups are explicit. The launcher never restores a database automatically.
-Before a restore it verifies the backup's SHA-256 sidecar, then stops the running
-process components, restores the database, and starts them again.
+
+- **Online backups:** PostgreSQL (`pg_dump`), MySQL (`mysqldump --single-transaction`),
+  SQLite (online `VACUUM INTO` snapshot), SQL Server (`bcp`), and Oracle (`exp`)
+  run without stopping running application components.
+- **Embedded H2 backups & all restores:** before a restore the launcher verifies
+  the backup's SHA-256 sidecar, then stops dependent running process components
+  (or all running process components when `usedBy` is not set), restores the
+  database, and restarts them.
+- **SQLite / H2 restore safety:** restores write to a temporary file, clean up
+  stale `-wal`/`-shm` (or `.lock.db`/`.trace.db`) files, and rename atomically.
+- **SQL Server restore safety:** constraints are disabled before clearing tables
+  (with `DELETE` fallback for FK-referenced tables), `bcp in` runs with `-E -k`
+  to preserve identity values and nulls, and constraints are re-enabled with
+  `WITH CHECK`. SQL Server restores are not atomic.
+- **Scheduled failure backoff:** a failing scheduled backup emits `backup.failed`
+  and backs off exponentially instead of blocking other environments or retrying
+  every monitor tick.
 
 ## Optional encryption
 

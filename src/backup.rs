@@ -1,6 +1,8 @@
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -10,6 +12,58 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::Database;
+
+const DEFAULT_BACKUP_TIMEOUT_SECONDS: u64 = 1800;
+
+/// Returns true only for database providers whose backup requires stopping
+/// attached application components (embedded H2 file copy). PostgreSQL,
+/// MySQL, SQLite (online VACUUM INTO), SQL Server, and Oracle are online-safe.
+pub fn requires_component_stop_for_backup(url: &str) -> bool {
+    h2_file(url).is_some()
+}
+
+fn backup_timeout() -> Duration {
+    let seconds = std::env::var("NEOSCO_BACKUP_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECONDS);
+    Duration::from_secs(seconds)
+}
+
+pub async fn backup_async(
+    database: Database,
+    password: Option<String>,
+    destination: PathBuf,
+    base_dir: PathBuf,
+) -> Result<()> {
+    let timeout = backup_timeout();
+    let handle = tokio::task::spawn_blocking(move || {
+        backup(&database, password.as_deref(), &destination, &base_dir)
+    });
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => bail!("backup task failed: {error}"),
+        Err(_) => bail!("backup timed out after {}s", timeout.as_secs()),
+    }
+}
+
+pub async fn restore_async(
+    database: Database,
+    password: Option<String>,
+    source: PathBuf,
+    base_dir: PathBuf,
+) -> Result<()> {
+    let timeout = backup_timeout();
+    let handle = tokio::task::spawn_blocking(move || {
+        restore(&database, password.as_deref(), &source, &base_dir)
+    });
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => bail!("restore task failed: {error}"),
+        Err(_) => bail!("restore timed out after {}s", timeout.as_secs()),
+    }
+}
 
 pub fn sha256_file(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -85,12 +139,30 @@ pub fn backup(
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut input = File::open(&source)?;
-        let output = File::create(destination)?;
-        let mut encoder = GzEncoder::new(output, Compression::default());
-        std::io::copy(&mut input, &mut encoder)?;
-        encoder.finish()?;
-        return Ok(());
+        // F-07: Use SQLite's online VACUUM INTO so live WAL databases back up
+        // consistently without stopping running components.
+        let snapshot = destination
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".sqlite-snap-{}", uuid::Uuid::new_v4()));
+        let snapshot_result = (|| -> Result<()> {
+            let conn = rusqlite::Connection::open_with_flags(
+                &source,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .with_context(|| format!("open SQLite database {}", source.display()))?;
+            conn.busy_timeout(Duration::from_secs(30))?;
+            conn.execute("VACUUM INTO ?1", [snapshot.to_string_lossy().as_ref()])
+                .with_context(|| format!("online SQLite snapshot of {}", source.display()))?;
+            let mut input = File::open(&snapshot)?;
+            let output = File::create(destination)?;
+            let mut encoder = GzEncoder::new(output, Compression::default());
+            std::io::copy(&mut input, &mut encoder)?;
+            encoder.finish()?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&snapshot);
+        return snapshot_result;
     }
 
     if database.url.starts_with("jdbc:mysql:") {
@@ -118,7 +190,7 @@ pub fn backup(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(password) = password {
-            command.arg(format!("--password={password}"));
+            command.env("MYSQL_PWD", password);
         }
         let mut child = command
             .spawn()
@@ -201,24 +273,39 @@ pub fn restore(
             std::fs::create_dir_all(parent)?;
         }
         let lock = path.with_extension("lock.db");
-        let _ = std::fs::remove_file(lock);
+        let trace = path.with_extension("trace.db");
+        let temp_target = target.with_file_name(format!(".h2-restore-{}", uuid::Uuid::new_v4()));
         use std::io::Read;
         let mut probe = File::open(source).with_context(|| format!("open {}", source.display()))?;
         let mut magic = [0u8; 2];
         let gzip = probe.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
         drop(probe);
-        if gzip {
-            let input = File::open(source).with_context(|| format!("open {}", source.display()))?;
-            let mut decoder = GzDecoder::new(input);
-            let mut output =
-                File::create(&target).with_context(|| format!("create {}", target.display()))?;
-            std::io::copy(&mut decoder, &mut output)
-                .with_context(|| format!("restore {} to {}", source.display(), target.display()))?;
-        } else {
-            std::fs::copy(source, &target)
-                .with_context(|| format!("restore {} to {}", source.display(), target.display()))?;
+        let write_result = (|| -> Result<()> {
+            if gzip {
+                let input =
+                    File::open(source).with_context(|| format!("open {}", source.display()))?;
+                let mut decoder = GzDecoder::new(input);
+                let mut output = File::create(&temp_target)
+                    .with_context(|| format!("create {}", temp_target.display()))?;
+                std::io::copy(&mut decoder, &mut output).with_context(|| {
+                    format!("restore {} to {}", source.display(), target.display())
+                })?;
+                output.sync_all()?;
+            } else {
+                std::fs::copy(source, &temp_target).with_context(|| {
+                    format!("restore {} to {}", source.display(), target.display())
+                })?;
+            }
+            let _ = std::fs::remove_file(&lock);
+            let _ = std::fs::remove_file(&trace);
+            std::fs::rename(&temp_target, &target)
+                .with_context(|| format!("rename restored H2 to {}", target.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp_target);
         }
-        return Ok(());
+        return write_result;
     }
 
     if let Some(path) = sqlite_file(&database.url) {
@@ -229,20 +316,37 @@ pub fn restore(
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // F-23: Restore to a temp file, remove stale -wal/-shm files so SQLite cannot
+        // replay old WAL frames over restored data, then atomically rename into place.
+        let temp_target =
+            target.with_file_name(format!(".sqlite-restore-{}", uuid::Uuid::new_v4()));
         use std::io::Read;
         let mut probe = File::open(source).with_context(|| format!("open {}", source.display()))?;
         let mut magic = [0u8; 2];
         let gzip = probe.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
         drop(probe);
-        if gzip {
-            let input = File::open(source)?;
-            let mut decoder = GzDecoder::new(input);
-            let mut output = File::create(&target)?;
-            std::io::copy(&mut decoder, &mut output)?;
-        } else {
-            std::fs::copy(source, &target)?;
+        let write_result = (|| -> Result<()> {
+            if gzip {
+                let input = File::open(source)?;
+                let mut decoder = GzDecoder::new(input);
+                let mut output = File::create(&temp_target)?;
+                std::io::copy(&mut decoder, &mut output)?;
+                output.sync_all()?;
+            } else {
+                std::fs::copy(source, &temp_target)?;
+            }
+            let wal = PathBuf::from(format!("{}-wal", target.display()));
+            let shm = PathBuf::from(format!("{}-shm", target.display()));
+            let _ = std::fs::remove_file(&wal);
+            let _ = std::fs::remove_file(&shm);
+            std::fs::rename(&temp_target, &target)
+                .with_context(|| format!("rename restored SQLite to {}", target.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp_target);
         }
-        return Ok(());
+        return write_result;
     }
 
     if database.url.starts_with("jdbc:mysql:") {
@@ -259,7 +363,7 @@ pub fn restore(
             &name,
         ]);
         if let Some(password) = password {
-            command.arg(format!("--password={password}"));
+            command.env("MYSQL_PWD", password);
         }
         command.stdin(Stdio::piped());
         let mut child = command
@@ -411,6 +515,7 @@ fn mssql_restore(database: &Database, password: Option<&str>, source: &Path) -> 
         }
         let sqlcmd = std::env::var("NEOSCO_SQLCMD").unwrap_or_else(|_| "sqlcmd".to_string());
         let bcp = std::env::var("NEOSCO_BCP").unwrap_or_else(|_| "bcp".to_string());
+        let mut qualified_tables = Vec::with_capacity(manifest.tables.len());
         for table in &manifest.tables {
             if table.file.contains('/')
                 || table.file.contains('\\')
@@ -419,7 +524,11 @@ fn mssql_restore(database: &Database, password: Option<&str>, source: &Path) -> 
             {
                 bail!("invalid SQL Server backup manifest entry");
             }
-            let qualified = mssql_quote_table(&table.table);
+            qualified_tables.push((mssql_quote_table(&table.table), table.file.clone()));
+        }
+        // F-23: Disable constraints across all tables, clear with TRUNCATE/DELETE
+        // fallback, bulk-insert preserving identity & nulls (-E -k), then re-enable.
+        for (qualified, _) in &qualified_tables {
             mssql_sqlcmd(
                 &sqlcmd,
                 &host,
@@ -427,7 +536,20 @@ fn mssql_restore(database: &Database, password: Option<&str>, source: &Path) -> 
                 &name,
                 database,
                 password,
-                &format!("SET NOCOUNT ON; TRUNCATE TABLE {qualified};"),
+                &format!("SET NOCOUNT ON; ALTER TABLE {qualified} NOCHECK CONSTRAINT ALL;"),
+            )?;
+        }
+        for (qualified, file) in &qualified_tables {
+            mssql_sqlcmd(
+                &sqlcmd,
+                &host,
+                &port,
+                &name,
+                database,
+                password,
+                &format!(
+                    "SET NOCOUNT ON; BEGIN TRY TRUNCATE TABLE {qualified}; END TRY BEGIN CATCH DELETE FROM {qualified}; END CATCH;"
+                ),
             )?;
             mssql_bcp(
                 &bcp,
@@ -436,9 +558,22 @@ fn mssql_restore(database: &Database, password: Option<&str>, source: &Path) -> 
                 &name,
                 database,
                 password,
-                &qualified,
+                qualified,
                 "in",
-                &work.join(&table.file),
+                &work.join(file),
+            )?;
+        }
+        for (qualified, _) in &qualified_tables {
+            mssql_sqlcmd(
+                &sqlcmd,
+                &host,
+                &port,
+                &name,
+                database,
+                password,
+                &format!(
+                    "SET NOCOUNT ON; ALTER TABLE {qualified} WITH CHECK CHECK CONSTRAINT ALL;"
+                ),
             )?;
         }
         Ok(())
@@ -501,7 +636,7 @@ fn mssql_sqlcmd(
         sql,
     ]);
     if let Some(password) = password {
-        command.arg("-P").arg(password);
+        command.env("SQLCMDPASSWORD", password);
     }
     let output = command
         .output()
@@ -543,8 +678,11 @@ fn mssql_bcp(
         "-b",
         "10000",
     ]);
+    if direction == "in" {
+        command.args(["-E", "-k"]);
+    }
     if let Some(password) = password {
-        command.arg("-P").arg(password);
+        command.env("SQLCMDPASSWORD", password);
     }
     let output = command
         .output()
@@ -569,6 +707,24 @@ fn mssql_quote_table(table: &str) -> String {
     )
 }
 
+fn write_private_file(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+    }
+    Ok(())
+}
+
 fn oracle_backup(database: &Database, password: Option<&str>, destination: &Path) -> Result<()> {
     let (host, port, service) = oracle_target(&database.url)?;
     let password = password
@@ -576,17 +732,25 @@ fn oracle_backup(database: &Database, password: Option<&str>, destination: &Path
         .ok_or_else(|| anyhow::anyhow!("Oracle password is required for exp"))?;
     let program = std::env::var("NEOSCO_EXP").unwrap_or_else(|_| "exp".to_string());
     let log = destination.with_extension("exp.log");
+    let parfile = destination
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".exp-par-{}", uuid::Uuid::new_v4()));
+    let par_contents = format!(
+        "userid={}/{}@//{host}:{port}/{service}\nfile={}\nlog={}\nconsistent=y\nstatistics=none\ncompress=n\n",
+        database.username,
+        password,
+        destination.display(),
+        log.display()
+    );
+    write_private_file(&parfile, &par_contents)?;
     let status = Command::new(&program)
-        .arg(format!(
-            "{}/{}@//{host}:{port}/{service}",
-            database.username, password
-        ))
-        .arg(format!("file={}", destination.display()))
-        .arg(format!("log={}", log.display()))
-        .args(["consistent=y", "statistics=none", "compress=n"])
+        .arg(format!("parfile={}", parfile.display()))
         .status()
-        .with_context(|| format!("run {program} (is the Oracle export client installed?)"))?;
+        .with_context(|| format!("run {program} (is the Oracle export client installed?)"));
+    let _ = std::fs::remove_file(&parfile);
     let _ = std::fs::remove_file(&log);
+    let status = status?;
     if !oracle_status_ok(status) {
         bail!("{program} failed with {status}");
     }
@@ -600,17 +764,25 @@ fn oracle_restore(database: &Database, password: Option<&str>, source: &Path) ->
         .ok_or_else(|| anyhow::anyhow!("Oracle password is required for imp"))?;
     let program = std::env::var("NEOSCO_IMP").unwrap_or_else(|_| "imp".to_string());
     let log = source.with_extension("imp.log");
+    let parfile = source
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".imp-par-{}", uuid::Uuid::new_v4()));
+    let par_contents = format!(
+        "userid={}/{}@//{host}:{port}/{service}\nfile={}\nlog={}\nignore=y\ncommit=y\n",
+        database.username,
+        password,
+        source.display(),
+        log.display()
+    );
+    write_private_file(&parfile, &par_contents)?;
     let status = Command::new(&program)
-        .arg(format!(
-            "{}/{}@//{host}:{port}/{service}",
-            database.username, password
-        ))
-        .arg(format!("file={}", source.display()))
-        .arg(format!("log={}", log.display()))
-        .args(["ignore=y", "commit=y"])
+        .arg(format!("parfile={}", parfile.display()))
         .status()
-        .with_context(|| format!("run {program} (is the Oracle import client installed?)"))?;
+        .with_context(|| format!("run {program} (is the Oracle import client installed?)"));
+    let _ = std::fs::remove_file(&parfile);
     let _ = std::fs::remove_file(&log);
+    let status = status?;
     if !oracle_status_ok(status) {
         bail!("{program} failed with {status}");
     }
@@ -804,18 +976,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn backs_up_and_restores_sqlserver_tables_with_bcp() {
+        let _env_guard = crate::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = tempfile::tempdir().unwrap();
+        let sqlcmd_argv = directory.path().join("sqlcmd-argv.log");
         let sqlcmd = directory.path().join("fake-sqlcmd.sh");
         executable(
             &sqlcmd,
-            "#!/bin/sh\ncase \" $* \" in\n  *sys.tables*) printf 'dbo.users\\ndbo.orders\\n' ;;\nesac\nexit 0\n",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n  *sys.tables*) printf 'dbo.users\\ndbo.orders\\n' ;;\nesac\nexit 0\n",
+                sqlcmd_argv.display()
+            ),
         );
         let in_log = directory.path().join("bcp-in.log");
+        let bcp_argv = directory.path().join("bcp-argv.log");
         let bcp = directory.path().join("fake-bcp.sh");
         executable(
             &bcp,
             &format!(
-                "#!/bin/sh\nif [ \"$2\" = out ]; then printf 'data-for-%s' \"$1\" > \"$3\"; else printf '%s ' \"$1\" >> '{}'; cat \"$3\" >> '{}'; printf '\\n' >> '{}'; fi\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$2\" = out ]; then printf 'data-for-%s' \"$1\" > \"$3\"; else printf '%s ' \"$1\" >> '{}'; cat \"$3\" >> '{}'; printf '\\n' >> '{}'; fi\nexit 0\n",
+                bcp_argv.display(),
                 in_log.display(),
                 in_log.display(),
                 in_log.display()
@@ -830,7 +1011,7 @@ mod tests {
             password_ref: "site-db".into(),
         };
         let backup_file = directory.path().join("site.mssql.tar.gz");
-        backup(&db, Some("secret"), &backup_file, directory.path()).unwrap();
+        backup(&db, Some("secret-mssql-pw"), &backup_file, directory.path()).unwrap();
         assert!(backup_file.is_file());
         let inspect = directory.path().join("inspect");
         std::fs::create_dir_all(&inspect).unwrap();
@@ -845,10 +1026,21 @@ mod tests {
         );
 
         std::fs::write(&in_log, "").unwrap();
-        restore(&db, Some("secret"), &backup_file, directory.path()).unwrap();
+        restore(&db, Some("secret-mssql-pw"), &backup_file, directory.path()).unwrap();
         let log = std::fs::read_to_string(&in_log).unwrap();
         assert!(log.contains("[dbo].[users] data-for-dbo.users"), "{log}");
         assert!(log.contains("[dbo].[orders] data-for-dbo.orders"), "{log}");
+        // F-22 & F-23: password never in argv; bcp in passes -E -k; constraints disabled/re-enabled.
+        let bcp_args = std::fs::read_to_string(&bcp_argv).unwrap();
+        let sql_args = std::fs::read_to_string(&sqlcmd_argv).unwrap();
+        assert!(!bcp_args.contains("secret-mssql-pw"), "{bcp_args}");
+        assert!(!sql_args.contains("secret-mssql-pw"), "{sql_args}");
+        assert!(bcp_args.contains(" -E -k"), "{bcp_args}");
+        assert!(sql_args.contains("NOCHECK CONSTRAINT ALL"), "{sql_args}");
+        assert!(
+            sql_args.contains("WITH CHECK CHECK CONSTRAINT ALL"),
+            "{sql_args}"
+        );
         std::env::remove_var("NEOSCO_SQLCMD");
         std::env::remove_var("NEOSCO_BCP");
     }
@@ -857,17 +1049,23 @@ mod tests {
     #[test]
     fn backs_up_and_restores_oracle_with_exp_and_imp() {
         let directory = tempfile::tempdir().unwrap();
+        let exp_argv = directory.path().join("exp-argv.log");
         let exp = directory.path().join("fake-exp.sh");
         executable(
             &exp,
-            "#!/bin/sh\nfile=\"\"\nfor arg in \"$@\"; do case \"$arg\" in file=*) file=\"${arg#file=}\" ;; esac; done\nprintf 'oracle-data' > \"$file\"\nexit 0\n",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\npar=\"\"\nfor arg in \"$@\"; do case \"$arg\" in parfile=*) par=\"${{arg#parfile=}}\" ;; esac; done\nfile=\"$(sed -n 's/^file=//p' \"$par\")\"\nprintf 'oracle-data' > \"$file\"\nexit 0\n",
+                exp_argv.display()
+            ),
         );
         let imp_log = directory.path().join("imp.log");
+        let imp_argv = directory.path().join("imp-argv.log");
         let imp = directory.path().join("fake-imp.sh");
         executable(
             &imp,
             &format!(
-                "#!/bin/sh\nfile=\"\"\nfor arg in \"$@\"; do case \"$arg\" in file=*) file=\"${{arg#file=}}\" ;; esac; done\nprintf '%s' \"$file\" > '{}'\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\npar=\"\"\nfor arg in \"$@\"; do case \"$arg\" in parfile=*) par=\"${{arg#parfile=}}\" ;; esac; done\nfile=\"$(sed -n 's/^file=//p' \"$par\")\"\nprintf '%s' \"$file\" > '{}'\nexit 0\n",
+                imp_argv.display(),
                 imp_log.display()
             ),
         );
@@ -880,18 +1078,57 @@ mod tests {
             password_ref: "site-db".into(),
         };
         let backup_file = directory.path().join("site.oracle.dmp");
-        backup(&db, Some("secret"), &backup_file, directory.path()).unwrap();
+        backup(&db, Some("secret-ora-pw"), &backup_file, directory.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&backup_file).unwrap(),
             "oracle-data"
         );
-        restore(&db, Some("secret"), &backup_file, directory.path()).unwrap();
+        restore(&db, Some("secret-ora-pw"), &backup_file, directory.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&imp_log).unwrap(),
             backup_file.display().to_string()
         );
+        // F-22: password never appears in exp/imp argv.
+        assert!(!std::fs::read_to_string(&exp_argv)
+            .unwrap()
+            .contains("secret-ora-pw"));
+        assert!(!std::fs::read_to_string(&imp_argv)
+            .unwrap()
+            .contains("secret-ora-pw"));
         std::env::remove_var("NEOSCO_EXP");
         std::env::remove_var("NEOSCO_IMP");
+    }
+
+    #[test]
+    fn sqlite_online_backup_and_wal_cleaning_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_file = directory.path().join("app.sqlite");
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE items(v TEXT); INSERT INTO items VALUES ('v1');",
+        )
+        .unwrap();
+        let db = Database {
+            mode: DatabaseMode::External,
+            url: format!("jdbc:sqlite:{}", db_file.display()),
+            username: "".into(),
+            password_ref: "db".into(),
+        };
+        let backup_file = directory.path().join("snap.sqlite.gz");
+        // Back up while connection is still open in WAL mode!
+        backup(&db, None, &backup_file, directory.path()).unwrap();
+        conn.execute("INSERT INTO items VALUES ('v2')", []).unwrap();
+        drop(conn);
+        // Leave a stale -wal file around to verify restore removes it.
+        let wal = PathBuf::from(format!("{}-wal", db_file.display()));
+        std::fs::write(&wal, b"stale wal bytes").unwrap();
+        restore(&db, None, &backup_file, directory.path()).unwrap();
+        assert!(!wal.exists(), "stale -wal file must be removed on restore");
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
     #[test]
     fn backs_up_and_restores_h2_file() {

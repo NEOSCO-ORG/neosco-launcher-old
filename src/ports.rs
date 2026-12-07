@@ -3,8 +3,30 @@ use std::net::TcpListener;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-pub const DEFAULT_RANGE: &str = "41000-41999";
+pub const DEFAULT_RANGE: &str = "20000-20999";
 pub const DEFAULT_BLOCK_SIZE: u16 = 8;
+
+/// Returns the host OS ephemeral TCP port range `(start, end)`.
+pub fn ephemeral_port_range() -> (u16, u16) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") {
+            let mut parts = text.split_whitespace();
+            if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                if let (Ok(start), Ok(end)) = (a.parse::<u16>(), b.parse::<u16>()) {
+                    if start <= end {
+                        return (start, end);
+                    }
+                }
+            }
+        }
+        (32768, 60999)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (49152, 65535)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,14 +39,23 @@ pub struct PortRange {
 impl Default for PortRange {
     fn default() -> Self {
         Self {
-            start: 41000,
-            end: 41999,
+            start: 20000,
+            end: 20999,
             block_size: DEFAULT_BLOCK_SIZE,
         }
     }
 }
 
 impl PortRange {
+    /// Returns the OS ephemeral range if this managed port range overlaps it.
+    pub fn overlaps_ephemeral(&self) -> Option<(u16, u16)> {
+        let (eph_start, eph_end) = ephemeral_port_range();
+        if self.start <= eph_end && eph_start <= self.end {
+            Some((eph_start, eph_end))
+        } else {
+            None
+        }
+    }
     pub fn from_env() -> Result<Self> {
         let range =
             std::env::var("NEOSCO_PORT_RANGE").unwrap_or_else(|_| DEFAULT_RANGE.to_string());
@@ -178,13 +209,19 @@ pub fn allocate_block(
 
 /// Picks a free port inside an environment block. `preferred` is the port the
 /// component used before, so restarts keep the same port when possible.
+/// Honors an already-persisted `base` even if `NEOSCO_PORT_RANGE` changed later.
 pub fn allocate_port(
     range: &PortRange,
     base: u16,
     used_ports: &[u16],
     preferred: Option<u16>,
 ) -> Result<u16> {
-    let end = range.block_end(base)?;
+    let end = match range.block_end(base) {
+        Ok(end) => end,
+        Err(_) => base
+            .checked_add(range.block_size.saturating_sub(1))
+            .ok_or_else(|| anyhow::anyhow!("port block base {base} overflows u16"))?,
+    };
     if let Some(port) = preferred {
         if (base..=end).contains(&port) && !used_ports.contains(&port) && port_available(port) {
             return Ok(port);

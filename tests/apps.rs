@@ -102,7 +102,57 @@ async fn apps_are_environment_scoped_and_database_queries_work() {
         .unwrap();
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
     let output: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(output["readOnly"], true);
     assert!(output["output"].as_str().unwrap().contains("ok"));
+
+    // F-03: readOnly=true blocks writes and leaves row count unchanged.
+    let response = client
+        .post(format!("{base}/apps/analytics/query"))
+        .json(&json!({ "sql": "INSERT INTO sample VALUES ('blocked')", "readOnly": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400, "{}", response.text().await.unwrap());
+
+    // F-03: omitting readOnly falls back to app settings.readOnly (true).
+    let response = client
+        .post(format!("{base}/apps/analytics/query"))
+        .json(&json!({ "sql": "INSERT INTO sample VALUES ('blocked-default')" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400, "{}", response.text().await.unwrap());
+
+    // F-03: multi-statement escape attempt is rejected in read-only mode.
+    let response = client
+        .post(format!("{base}/apps/analytics/query"))
+        .json(&json!({ "sql": "SELECT 1; INSERT INTO sample VALUES ('escape')", "readOnly": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400, "{}", response.text().await.unwrap());
+
+    let count: i64 = rusqlite::Connection::open(&sqlite_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sample", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // Explicit readOnly=false succeeds.
+    let response = client
+        .post(format!("{base}/apps/analytics/query"))
+        .json(&json!({ "sql": "INSERT INTO sample VALUES ('allowed')", "readOnly": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let output: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(output["readOnly"], false);
+    let count: i64 = rusqlite::Connection::open(&sqlite_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sample", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
 
     let response = client
         .post(format!("{base}/apps/analytics/backup"))
